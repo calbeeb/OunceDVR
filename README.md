@@ -51,7 +51,7 @@ Make sure you are successfully able to boot into kaiHEN before attempting instal
 1. Download `OunceDVR-module.nso` (and optionally `OunceDVR-config.nro`) and `subsdk9` from the latest release 
 2. Copy `OunceDVR-module.nso` to `sdmc:/kaihen/plugins`, creating the `plugins` folder if needed. (if downloaded, copy `OunceDVR-config.nro` to `sdmc:/switch/OunceDVR`)
     * If updating or replacing `OunceDVR-module.nso`, delete `sdmc:/kaihen/plugin-packages/OunceDVR-module.nsp`. You currently must reboot for changes to take effect
-3. For each game you want to stream, copy `subsdk9` to `sdmc:/kaihen/contents/<TITLE_ID>/exefs/subsdk9`, replacing `<TITLE_ID>`. The install path for Mario Kart World would be `sdmc:/kaihen/contents/0400C3F00006E000/exefs/subsdk9` for example.
+3. For each game you want to stream, copy `subsdk9` to `sdmc:/kaihen/contents/<TITLE_ID>/exefs/`, replacing `<TITLE_ID>`. The install path for Mario Kart World would be `sdmc:/kaihen/contents/0400C3F00006E000/exefs/` for example.
     * Currently, this must be done for each game individually. Updates may add functionality to do this semi-automatically through `OunceDVR-config.nro`, or be applied globally if kaiHEN updates to allow this
 
 ### Client Installation

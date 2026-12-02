@@ -83,7 +83,7 @@ audio_port = 8081
 ```
 
 ### Client Usage
-For GUI interface usage on Windows:
+For GUI interface usage:
 1. Open `client-GUI.py`
 2. Enter your console's IP address
 3. Change the starting volume or toggle audio streaming as required

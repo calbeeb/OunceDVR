@@ -22,7 +22,7 @@ Set-Location $scriptDir
 
 if ($Clean) {
     Write-Host "Cleaning..."
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, stream-module.nso, build/stream-module.elf
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, OunceDVR-module.nso, build/OunceDVR-module.elf
     Write-Host "Clean complete."
     exit 0
 }
@@ -41,7 +41,7 @@ $cflags = @(
     "-Isource"
 )
 
-$sources = @("main.c", "config.c", "capture.c", "network.c", "audio.c", "usb.c")
+$sources = @("main.c", "config.c", "ipc.c", "network.c", "audio.c")
 $objs = @()
 
 foreach ($src in $sources) {
@@ -67,18 +67,18 @@ $libs = @(
     "-lounce_core"
 )
 
-Write-Host "Linking build/stream-module.elf..."
-& $gcc $ldflags $objs $libs -o "build/stream-module.elf"
+Write-Host "Linking build/OunceDVR-module.elf..."
+& $gcc $ldflags $objs $libs -o "build/OunceDVR-module.elf"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Linking failed."
     exit 1
 }
 
-Write-Host "Creating stream-module.nso..."
-& $elf2nso "build/stream-module.elf" "stream-module.nso"
+Write-Host "Creating OunceDVR-module.nso..."
+& $elf2nso "build/OunceDVR-module.elf" "OunceDVR-module.nso"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "elf2nso failed."
     exit 1
 }
 
-Write-Host "Build successful: stream-module.nso" -ForegroundColor Green
+Write-Host "Build successful: OunceDVR-module.nso" -ForegroundColor Green

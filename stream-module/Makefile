@@ -3,7 +3,7 @@ ifeq ($(strip $(DEVKITPRO)),)
 $(error "Please set DEVKITPRO in your environment")
 endif
 
-TARGET := stream-module
+TARGET := OunceDVR-module
 BUILD := build
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 include $(DEVKITPRO)/libounce/switch2_cpu.mk
@@ -16,7 +16,7 @@ LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections
 LIBS := -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib \
     -lkaihen_plugin -lounce_core
 
-OBJS := $(BUILD)/main.o $(BUILD)/config.o $(BUILD)/capture.o $(BUILD)/network.o $(BUILD)/audio.o $(BUILD)/usb.o
+OBJS := $(BUILD)/main.o $(BUILD)/config.o $(BUILD)/ipc.o $(BUILD)/network.o $(BUILD)/audio.o
 
 all: $(TARGET).nso
 

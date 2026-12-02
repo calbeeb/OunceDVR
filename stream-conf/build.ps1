@@ -18,8 +18,8 @@ $gcc = "${prefix}gcc.exe"
 $elf2nro = "$devkitpro/tools/bin/elf2nro.exe"
 $nacptool = "$devkitpro/tools/bin/nacptool.exe"
 
-$appVersion = "0.4.0"
-$appTitle   = "SimpleStreamer"
+$appVersion = "0.5.0"
+$appTitle   = "OunceDVR Config"
 $appAuthor  = "calbeeb"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -27,7 +27,7 @@ Set-Location $scriptDir
 
 if ($Clean) {
     Write-Host "Cleaning..."
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, stream-conf.nro, build/stream-conf.elf
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, OunceDVR-config.nro, build/OunceDVR-config.elf
     Write-Host "Clean complete."
     exit 0
 }
@@ -72,25 +72,25 @@ $libs = @(
     "-lounce"
 )
 
-Write-Host "Linking build/stream-conf.elf..."
-& $gcc $ldflags $objs $libs -o "build/stream-conf.elf"
+Write-Host "Linking build/OunceDVR-config.elf..."
+& $gcc $ldflags $objs $libs -o "build/OunceDVR-config.elf"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Linking failed."
     exit 1
 }
 
-Write-Host "Creating build/stream-conf.nacp..."
-& $nacptool --create $appTitle $appAuthor $appVersion "build/stream-conf.nacp"
+Write-Host "Creating build/OunceDVR-config.nacp..."
+& $nacptool --create $appTitle $appAuthor $appVersion "build/OunceDVR-config.nacp"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "nacptool failed."
     exit 1
 }
 
-Write-Host "Creating stream-conf.nro..."
-& $elf2nro "build/stream-conf.elf" "stream-conf.nro" "--nacp=build/stream-conf.nacp"
+Write-Host "Creating OunceDVR-config.nro..."
+& $elf2nro "build/OunceDVR-config.elf" "OunceDVR-config.nro" "--nacp=build/OunceDVR-config.nacp"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "elf2nro failed."
     exit 1
 }
 
-Write-Host "Build successful: stream-conf.nro" -ForegroundColor Green
+Write-Host "Build successful: OunceDVR-config.nro" -ForegroundColor Green

@@ -1,0 +1,5 @@
+/* A module exports nothing: rtld looks symbols up across all of the
+ * game's modules in load order, and the module loads before sdk. */
+{
+    local: *;
+};

@@ -10,14 +10,13 @@
 
 void stream_ensure_log_dir(void) {
     mkdir("sdmc:/switch", 0777);
-    mkdir("sdmc:/switch/SimpleStreamer", 0777);
+    mkdir("sdmc:/switch/OunceDVR", 0777);
     mkdir(STREAM_LOG_DIR, 0777);
 }
 
 void stream_config_defaults(StreamConfig* cfg) {
     cfg->streaming_enabled = true;
     cfg->audio_enabled     = true;
-    cfg->usb_enabled       = true;
     cfg->video_port        = STREAM_PORT;
     cfg->audio_port        = AUDIO_STREAM_PORT;
 }
@@ -31,19 +30,18 @@ static bool write_default_config(const char* path, const StreamConfig* def) {
 
     int written = fprintf(
         f,
-        "# SimpleStreamer boot configuration\n"
+        "# OunceDVR boot configuration\n"
         "# Booleans accept: true, false, 1, 0\n"
         "# Ports accept: 1-65535 (video_port and audio_port must differ)\n"
+        "# Bitrate is controlled live from the PC client.\n"
         "# Delete this file to regenerate defaults.\n"
         "\n"
         "streaming_enabled = %s\n"
         "audio_enabled = %s\n"
-        "usb_enabled = %s\n"
         "video_port = %u\n"
         "audio_port = %u\n",
         def->streaming_enabled ? "true" : "false",
         def->audio_enabled     ? "true" : "false",
-        def->usb_enabled       ? "true" : "false",
         (unsigned)def->video_port,
         (unsigned)def->audio_port
     );
@@ -119,19 +117,7 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
         if (err == ENOENT) {
             if (write_default_config(STREAM_CFG_PATH, cfg)) {
                 stream_write_log("[Config] Config not found; created default " STREAM_CFG_PATH ".");
-            } else {
-                char msg[200];
-                snprintf(msg, sizeof(msg),
-                         "[Config] Config not found and failed to create %s (errno=%d); using defaults.",
-                         STREAM_CFG_PATH, errno);
-                stream_write_log(msg);
             }
-        } else {
-            char msg[200];
-            snprintf(msg, sizeof(msg),
-                     "[Config] Failed to open %s (errno=%d); using defaults.",
-                     STREAM_CFG_PATH, err);
-            stream_write_log(msg);
         }
         return;
     }
@@ -141,7 +127,6 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
 
     bool seen_streaming  = false;
     bool seen_audio      = false;
-    bool seen_usb        = false;
     bool seen_video_port = false;
     bool seen_audio_port = false;
     int video_port_line  = 0;
@@ -153,21 +138,7 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
 
     while (fgets(buf, sizeof(buf), f) != NULL) {
         line_num++;
-        size_t raw_len = strlen(buf);
-
-        // Reject lines that exceed our buffer without terminating at newline or EOF
-        if (raw_len == sizeof(buf) - 1 && buf[raw_len - 1] != '\n') {
-            int next_ch = fgetc(f);
-            if (next_ch != EOF && next_ch != '\n') {
-                log_cfg_error(line_num, "line too long");
-                ok = false;
-                break;
-            }
-        }
-
         char* p = buf;
-
-        // Strip UTF-8 BOM on the first line if present (e.g. saved by Windows Notepad)
         if (line_num == 1 &&
             (unsigned char)p[0] == 0xEF &&
             (unsigned char)p[1] == 0xBB &&
@@ -175,16 +146,11 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
             p += 3;
         }
 
-        // Strip inline '#' comments before trimming
         char* hash = strchr(p, '#');
-        if (hash) {
-            *hash = '\0';
-        }
+        if (hash) *hash = '\0';
 
         p = trim_inplace(p);
-        if (*p == '\0') {
-            continue;
-        }
+        if (*p == '\0') continue;
 
         char* eq = strchr(p, '=');
         if (!eq) {
@@ -193,87 +159,39 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
             break;
         }
 
-        // Reject extra '=' characters inside value (not valid for any bool/port setting)
-        if (strchr(eq + 1, '=') != NULL) {
-            log_cfg_error(line_num, "unexpected extra '='");
-            ok = false;
-            break;
-        }
-
         *eq = '\0';
         char* key = trim_inplace(p);
         char* val = trim_inplace(eq + 1);
 
-        if (*key == '\0') {
-            log_cfg_error(line_num, "empty key");
-            ok = false;
-            break;
-        }
-        if (*val == '\0') {
-            char reason[96];
-            snprintf(reason, sizeof(reason), "empty value for '%s'", key);
-            log_cfg_error(line_num, reason);
-            ok = false;
-            break;
-        }
-
         if (strcmp(key, "streaming_enabled") == 0) {
-            if (seen_streaming) {
-                log_cfg_error(line_num, "duplicate key 'streaming_enabled'");
-                ok = false;
-                break;
-            }
-            if (!parse_bool_strict(val, &parsed.streaming_enabled)) {
-                log_cfg_error(line_num, "invalid boolean for 'streaming_enabled'");
+            if (seen_streaming || !parse_bool_strict(val, &parsed.streaming_enabled)) {
+                log_cfg_error(line_num, "invalid 'streaming_enabled'");
                 ok = false;
                 break;
             }
             seen_streaming = true;
         } else if (strcmp(key, "audio_enabled") == 0) {
-            if (seen_audio) {
-                log_cfg_error(line_num, "duplicate key 'audio_enabled'");
-                ok = false;
-                break;
-            }
-            if (!parse_bool_strict(val, &parsed.audio_enabled)) {
-                log_cfg_error(line_num, "invalid boolean for 'audio_enabled'");
+            if (seen_audio || !parse_bool_strict(val, &parsed.audio_enabled)) {
+                log_cfg_error(line_num, "invalid 'audio_enabled'");
                 ok = false;
                 break;
             }
             seen_audio = true;
         } else if (strcmp(key, "usb_enabled") == 0) {
-            if (seen_usb) {
-                log_cfg_error(line_num, "duplicate key 'usb_enabled'");
-                ok = false;
-                break;
-            }
-            if (!parse_bool_strict(val, &parsed.usb_enabled)) {
-                log_cfg_error(line_num, "invalid boolean for 'usb_enabled'");
-                ok = false;
-                break;
-            }
-            seen_usb = true;
+            // silently ignore legacy key from older streamer.cfg files
+            bool dummy = false;
+            (void)parse_bool_strict(val, &dummy);
         } else if (strcmp(key, "video_port") == 0) {
-            if (seen_video_port) {
-                log_cfg_error(line_num, "duplicate key 'video_port'");
-                ok = false;
-                break;
-            }
-            if (!parse_port_strict(val, &parsed.video_port)) {
-                log_cfg_error(line_num, "invalid port for 'video_port' (expected 1-65535)");
+            if (seen_video_port || !parse_port_strict(val, &parsed.video_port)) {
+                log_cfg_error(line_num, "invalid 'video_port'");
                 ok = false;
                 break;
             }
             seen_video_port = true;
             video_port_line = line_num;
         } else if (strcmp(key, "audio_port") == 0) {
-            if (seen_audio_port) {
-                log_cfg_error(line_num, "duplicate key 'audio_port'");
-                ok = false;
-                break;
-            }
-            if (!parse_port_strict(val, &parsed.audio_port)) {
-                log_cfg_error(line_num, "invalid port for 'audio_port' (expected 1-65535)");
+            if (seen_audio_port || !parse_port_strict(val, &parsed.audio_port)) {
+                log_cfg_error(line_num, "invalid 'audio_port'");
                 ok = false;
                 break;
             }
@@ -286,11 +204,6 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
             ok = false;
             break;
         }
-    }
-
-    if (ok && ferror(f)) {
-        log_cfg_error(line_num > 0 ? line_num : 1, "file read error");
-        ok = false;
     }
 
     fclose(f);
@@ -309,11 +222,10 @@ void stream_config_load(StreamConfig* cfg, bool sd_mounted) {
     *cfg = parsed;
     char msg[200];
     snprintf(msg, sizeof(msg),
-             "[Config] Loaded %s (streaming=%s, audio=%s, usb=%s, video_port=%u, audio_port=%u)",
+             "[Config] Loaded %s (streaming=%s, audio=%s, video_port=%u, audio_port=%u)",
              STREAM_CFG_PATH,
              cfg->streaming_enabled ? "true" : "false",
              cfg->audio_enabled     ? "true" : "false",
-             cfg->usb_enabled       ? "true" : "false",
              (unsigned)cfg->video_port,
              (unsigned)cfg->audio_port);
     stream_write_log(msg);

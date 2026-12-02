@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -13,8 +14,8 @@
 #include "stream.h"
 
 typedef struct __attribute__((packed)) {
-    u32 magic;      // 0x5357324A
-    u32 frame_size; // Frame size in bytes
+    u32 magic;        // STREAM_H264_MAGIC ("SW2H") or STREAM_KEEP_MAGIC ("SW2K")
+    u32 payload_size; // payload bytes following header
 } TcpFrameHeader;
 
 static bool send_all(int fd, const void* data, size_t len) {
@@ -23,19 +24,19 @@ static bool send_all(int fd, const void* data, size_t len) {
     int retry_count = 0;
     while (sent < len) {
         size_t chunk = len - sent;
-        if (chunk > 262144) chunk = 262144; // 256 KB blocks: ~6 bsdSend IPC calls per 1.5 MB frame
+        if (chunk > 131072) chunk = 131072;
         ssize_t n = send(fd, ptr + sent, chunk, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOBUFS || errno == ENOMEM) {
                 retry_count++;
-                if (retry_count > 500) { // 500 * 10ms = 5 seconds of retries
+                if (retry_count > 500) {
                     char err_log[128];
                     snprintf(err_log, sizeof(err_log), "send() timed out after 5s retry (errno=%d): sent=%zu/%zu",
                              errno, sent, len);
                     stream_write_log(err_log);
                     return false;
                 }
-                svcSleepThread(10000000ULL); // 10 ms yield
+                svcSleepThread(10000000ULL);
                 continue;
             }
             Result bsd_rc = socketGetLastResult();
@@ -55,8 +56,8 @@ static bool send_all(int fd, const void* data, size_t len) {
     return true;
 }
 
-static u32 query_current_ip(CaptureContext* ctx) {
-    if (!atomic_load(&ctx->nifm_inited)) return 1; // fallback: assume link up if nifm unavailable
+static u32 query_current_ip(StreamContext* ctx) {
+    if (!atomic_load(&ctx->nifm_inited)) return 1;
     u32 ip = 0;
     if (R_FAILED(nifmGetCurrentIpAddress(&ip))) {
         return 0;
@@ -79,7 +80,6 @@ static int create_tcp_listener(u16 port, const char* tag) {
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    // Important: Do NOT set sin_len. Horizon OS BSD expects standard { sin_family = AF_INET }
     struct sockaddr_in bind_addr = {0};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -104,10 +104,107 @@ static int create_tcp_listener(u16 port, const char* tag) {
     return fd;
 }
 
-void network_thread_func(void* arg) {
-    CaptureContext* ctx = (CaptureContext*)arg;
+typedef struct {
+    u8  buf[sizeof(TcpControlPacket)];
+    u32 filled;
+} CtrlRxState;
 
-    stream_write_log("network_thread_func started.");
+static void apply_control_packet(StreamContext* ctx, const TcpControlPacket* pkt, bool* need_idr) {
+    if (pkt->magic != STREAM_CTRL_MAGIC) {
+        return;
+    }
+
+    u32 req_br = pkt->bitrate_bps;
+    if (req_br < STREAM_MIN_BITRATE) req_br = STREAM_MIN_BITRATE;
+    if (req_br > STREAM_MAX_BITRATE) req_br = STREAM_MAX_BITRATE;
+
+    u32 cur_br = (u32)atomic_load(&ctx->target_bitrate_bps);
+    bool force = (pkt->flags & 1u) != 0;
+
+    if (req_br != cur_br || force) {
+        atomic_store(&ctx->target_bitrate_bps, req_br);
+        u32 new_gen = (u32)atomic_fetch_add(&ctx->config_gen, 1u) + 1u;
+
+        // flush queued old-generation packets and wait for fresh SPS+IDR
+        mutexLock(&ctx->pkt_mutex);
+        ctx->ring_head = 0;
+        ctx->ring_tail = 0;
+        ctx->ring_count = 0;
+        ctx->ring_overflow = false;
+        ctx->sps_pps_size = 0;
+        mutexUnlock(&ctx->pkt_mutex);
+
+        *need_idr = true;
+
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "[Ctrl] Applied PC bitrate: 1920x1080 @ %u kbps (gen=%u, force=%d)",
+                 req_br / 1000u, new_gen, force ? 1 : 0);
+        stream_write_log(msg);
+    }
+}
+
+// non-blocking poll for incoming client --> switch control packets (and early EOF detection).
+// returns false if the client closed the connection.
+static bool poll_client_control(StreamContext* ctx, int fd, CtrlRxState* rx, bool* need_idr) {
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 0);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) {
+            return true;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            return false;
+        }
+        if (!(pfd.revents & POLLIN)) {
+            return true;
+        }
+
+        size_t need = sizeof(TcpControlPacket) - rx->filled;
+        ssize_t n = recv(fd, rx->buf + rx->filled, need, MSG_DONTWAIT);
+        if (n == 0) {
+            return false; // client closed socket
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return true;
+            }
+            return false;
+        }
+        rx->filled += (u32)n;
+
+        if (rx->filled == sizeof(TcpControlPacket)) {
+            TcpControlPacket pkt = {0};
+            memcpy(&pkt, rx->buf, sizeof(pkt));
+            if (pkt.magic == STREAM_CTRL_MAGIC) {
+                apply_control_packet(ctx, &pkt, need_idr);
+                rx->filled = 0;
+            } else {
+                // re-sync by shifting 1 byte on corrupted input
+                memmove(rx->buf, rx->buf + 1, sizeof(TcpControlPacket) - 1);
+                rx->filled--;
+            }
+        }
+    }
+}
+
+void network_thread_func(void* arg) {
+    StreamContext* ctx = (StreamContext*)arg;
+    stream_write_log("network_thread_func (H.264) started.");
+
+    // local transmit buffer so ring slot can be released immediately under mutex
+    u8* tx_raw = (u8*)malloc(8u + H264_MAX_PKT_SIZE);
+    u8* sps_tx = (u8*)malloc(8u + H264_SPS_CACHE_MAX);
+    if (!tx_raw || !sps_tx) {
+        free(tx_raw);
+        free(sps_tx);
+        stream_write_log("TCP network thread OOM allocating tx buffers.");
+        return;
+    }
 
     int server_fd = -1;
     u32 bound_ip = 0;
@@ -116,7 +213,6 @@ void network_thread_func(void* arg) {
     while (!atomic_load(&ctx->stop_requested)) {
         u64 now_tick = armGetSystemTick();
 
-        // Periodically check Wi-Fi/network link & listener health (handles Sleep -> Wake recovery)
         if (server_fd < 0 || armTicksToNs(now_tick - last_link_check) >= 1000000000ULL) {
             last_link_check = now_tick;
             u32 cur_ip = query_current_ip(ctx);
@@ -126,16 +222,8 @@ void network_thread_func(void* arg) {
                 struct pollfd pfd = { .fd = server_fd, .events = POLLIN };
                 int pr = poll(&pfd, 1, 0);
                 if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "TCP listener invalidated (poll=%d revents=0x%x); rebinding...",
-                             pr, pfd.revents);
-                    stream_write_log(msg);
                     need_rebind = true;
                 } else if (cur_ip == 0 || cur_ip != bound_ip) {
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "TCP network changed (ip 0x%x -> 0x%x); resetting listener.",
-                             bound_ip, cur_ip);
-                    stream_write_log(msg);
                     need_rebind = true;
                 }
             }
@@ -156,7 +244,7 @@ void network_thread_func(void* arg) {
                     atomic_store(&ctx->net_listening, true);
                     char listen_msg[96];
                     snprintf(listen_msg, sizeof(listen_msg),
-                             "TCP low-latency JPEG streamer listening on port %u.",
+                             "TCP H.264 streamer listening on port %u.",
                              (unsigned)ctx->video_port);
                     stream_write_log(listen_msg);
                 } else {
@@ -177,10 +265,6 @@ void network_thread_func(void* arg) {
         if (client_fd < 0) {
             int err = errno;
             if (err != EAGAIN && err != EWOULDBLOCK && err != EINTR) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "TCP accept() error (errno=%d, bsd_rc=0x%x); rebinding listener.",
-                         err, socketGetLastResult());
-                stream_write_log(msg);
                 close(server_fd);
                 server_fd = -1;
                 ctx->listen_fd = -1;
@@ -189,7 +273,7 @@ void network_thread_func(void* arg) {
                 svcSleepThread(250000000ULL);
                 continue;
             }
-            svcSleepThread(50000000ULL); // 50 ms idle sleep waiting for client
+            svcSleepThread(50000000ULL);
             continue;
         }
 
@@ -198,117 +282,176 @@ void network_thread_func(void* arg) {
             continue;
         }
 
-        // Ensure client socket is in blocking mode (clear O_NONBLOCK inherited from server_fd)
         int cflags = fcntl(client_fd, F_GETFL, 0);
         fcntl(client_fd, F_SETFL, cflags & ~O_NONBLOCK);
 
-        // Disable Nagle's algorithm for instant low-latency packet dispatch
         int nodelay = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-        // 10-second send timeout to survive heavy app/game launches without aborting
-        struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
         setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        atomic_store(&ctx->client_connected, true);
-        stream_write_log("Client connected via TCP.");
+        // drain any initial control packet sent right on connect (give client up to 80 ms)
+        CtrlRxState ctrl_rx = {0};
+        bool need_idr = true;
+        {
+            struct pollfd pfd = { .fd = client_fd, .events = POLLIN };
+            if (poll(&pfd, 1, 80) > 0) {
+                poll_client_control(ctx, client_fd, &ctrl_rx, &need_idr);
+            }
+        }
 
-        u64 last_sent_seq = 0;
+        // reset ring for clean viewer start
+        mutexLock(&ctx->pkt_mutex);
+        ctx->ring_head = 0;
+        ctx->ring_tail = 0;
+        ctx->ring_count = 0;
+        ctx->ring_overflow = false;
+        mutexUnlock(&ctx->pkt_mutex);
+
+        atomic_fetch_add(&ctx->viewer_gen, 1u);
+        atomic_store(&ctx->client_connected, true);
+        stream_write_log("H.264 viewer connected via TCP.");
+
         u64 net_window_frames = 0;
         u64 net_window_start_tick = armGetSystemTick();
+        u64 last_tx_tick = net_window_start_tick;
         u64 perf_log_start_tick = net_window_start_tick;
 
         while (!atomic_load(&ctx->stop_requested) && atomic_load(&ctx->streaming_enabled)) {
-            u64 frame_size = 0;
-
-            mutexLock(&ctx->buf_mutex);
-            while (!atomic_load(&ctx->stop_requested) &&
-                   atomic_load(&ctx->streaming_enabled) &&
-                   ctx->ready_seq <= last_sent_seq) {
-                Result res = condvarWaitTimeout(&ctx->frame_cv, &ctx->buf_mutex, 100000000ULL);
-                if (R_FAILED(res)) {
-                    break;
-                }
+            if (!poll_client_control(ctx, client_fd, &ctrl_rx, &need_idr)) {
+                stream_write_log("Client disconnected (control poll EOF).");
+                break;
             }
 
-            if (ctx->ready_seq <= last_sent_seq) {
-                mutexUnlock(&ctx->buf_mutex);
+            u32 pkt_size = 0;
+            u32 pkt_flags = 0;
+            u32 pkt_gen = 0;
+            u32 sps_copy_sz = 0;
+
+            mutexLock(&ctx->pkt_mutex);
+            if (ctx->ring_count == 0) {
+                condvarWaitTimeout(&ctx->pkt_cv, &ctx->pkt_mutex, 100000000ULL); // 100 ms
+            }
+
+            if (ctx->ring_overflow) {
+                ctx->ring_overflow = false;
+                need_idr = true;
+            }
+
+            if (ctx->ring_count > 0) {
+                H264RingSlot* slot = &ctx->ring[ctx->ring_head];
+                pkt_size  = slot->size;
+                pkt_flags = slot->flags;
+                pkt_gen   = slot->config_gen;
+                memcpy(tx_raw + 8u, slot->payload, pkt_size);
+
+                ctx->ring_head = (ctx->ring_head + 1u) % H264_RING_SLOTS;
+                ctx->ring_count--;
+
+                // if IDR sync needed and this is an IDR without bundled SPS, grab cached SPS/PPS
+                if (need_idr && (pkt_flags & H264_PKT_FLAG_KEYFRAME) &&
+                    !(pkt_flags & H264_PKT_FLAG_CONFIG) &&
+                    ctx->sps_pps_size > 0 && ctx->sps_pps_gen == pkt_gen) {
+                    sps_copy_sz = ctx->sps_pps_size;
+                    memcpy(sps_tx + 8u, ctx->sps_pps_buf, sps_copy_sz);
+                }
+            }
+            mutexUnlock(&ctx->pkt_mutex);
+
+            if (pkt_size == 0) {
+                // send 0-byte keepalive every 1.0 s while idle so client never times out
+                u64 idle_tick = armGetSystemTick();
+                if (armTicksToNs(idle_tick - last_tx_tick) >= 1000000000ULL) {
+                    TcpFrameHeader ka = {
+                        .magic        = STREAM_KEEP_MAGIC,
+                        .payload_size = 0,
+                    };
+                    if (!send_all(client_fd, &ka, sizeof(ka))) {
+                        stream_write_log("Client disconnected (keepalive failed).");
+                        break;
+                    }
+                    last_tx_tick = idle_tick;
+                    atomic_store(&ctx->net_fps_x100, 0);
+                }
                 continue;
             }
 
-            if (!atomic_load(&ctx->stop_requested) &&
-                atomic_load(&ctx->streaming_enabled) &&
-                ctx->ready_size > 0 &&
-                ctx->ready_size <= CAP_BUF_SIZE) {
-                bool usb_also_needs = atomic_load(&ctx->usb_client_connected) &&
-                                      (ctx->usb_last_seq < ctx->ready_seq);
-                frame_size = ctx->ready_size;
-                last_sent_seq = ctx->ready_seq;
-                ctx->net_last_seq = last_sent_seq;
-                if (usb_also_needs) {
-                    // Both TCP and USB viewers are active: copy so USB keeps ready_idx intact
-                    memcpy(ctx->bufs[ctx->net_idx], ctx->bufs[ctx->ready_idx], frame_size);
+            // drop packets from superseded config generations
+            if (pkt_gen != (u32)atomic_load(&ctx->config_gen)) {
+                need_idr = true;
+                continue;
+            }
+
+            if (need_idr) {
+                if (pkt_flags & H264_PKT_FLAG_CONFIG) {
+                    // forward SPS/PPS config packet, keep waiting for IDR frame
+                } else if (pkt_flags & H264_PKT_FLAG_KEYFRAME) {
+                    if (sps_copy_sz > 0) {
+                        TcpFrameHeader shdr = {
+                            .magic        = STREAM_H264_MAGIC,
+                            .payload_size = sps_copy_sz,
+                        };
+                        memcpy(sps_tx, &shdr, sizeof(shdr));
+                        if (!send_all(client_fd, sps_tx, sizeof(shdr) + sps_copy_sz)) {
+                            stream_write_log("Client disconnected (SPS send failed).");
+                            break;
+                        }
+                    }
+                    need_idr = false;
                 } else {
-                    // Solo consumer: zero-copy buffer swap
-                    int tmp = ctx->net_idx;
-                    ctx->net_idx = ctx->ready_idx;
-                    ctx->ready_idx = tmp;
-                    ctx->ready_seq = 0;
+                    // skip non-IDR P-frame until sync point
+                    continue;
                 }
             }
-            mutexUnlock(&ctx->buf_mutex);
 
-            if (frame_size == 0) {
-                continue;
-            }
-
-            // Write 8-byte header directly into the prefix page immediately before bufs[net_idx]
-            u8* pkt = ctx->bufs[ctx->net_idx] - sizeof(TcpFrameHeader);
             TcpFrameHeader hdr = {
-                .magic      = STREAM_MAGIC,
-                .frame_size = (u32)frame_size,
+                .magic        = STREAM_H264_MAGIC,
+                .payload_size = pkt_size,
             };
-            memcpy(pkt, &hdr, sizeof(hdr));
+            memcpy(tx_raw, &hdr, sizeof(hdr));
 
-            u64 tx0 = armGetSystemTick();
-
-            // Send header + JPEG payload in a single contiguous send_all() pass
-            if (!send_all(client_fd, pkt, sizeof(hdr) + frame_size)) {
-                stream_write_log("Client disconnected (frame send failed).");
+            if (!send_all(client_fd, tx_raw, sizeof(hdr) + pkt_size)) {
+                stream_write_log("Client disconnected (H.264 send failed).");
                 break;
             }
 
             u64 tx1 = armGetSystemTick();
-            u32 net_us = (u32)(armTicksToNs(tx1 - tx0) / 1000ULL);
-            atomic_store(&ctx->last_net_us, net_us);
+            last_tx_tick = tx1;
 
-            net_window_frames++;
-            u64 elapsed_ns = armTicksToNs(tx1 - net_window_start_tick);
-            if (elapsed_ns >= 1000000000ULL) {
-                double nfps = ((double)net_window_frames * 1000000000.0) / (double)elapsed_ns;
-                atomic_store(&ctx->net_fps_x100, (u32)(nfps * 100.0));
-                net_window_frames = 0;
-                net_window_start_tick = tx1;
-            }
+            if (!(pkt_flags & H264_PKT_FLAG_CONFIG)) {
+                net_window_frames++;
+                u64 elapsed_ns = armTicksToNs(tx1 - net_window_start_tick);
+                if (elapsed_ns >= 1000000000ULL) {
+                    double nfps = ((double)net_window_frames * 1000000000.0) / (double)elapsed_ns;
+                    atomic_store(&ctx->net_fps_x100, (u32)(nfps * 100.0));
+                    net_window_frames = 0;
+                    net_window_start_tick = tx1;
+                }
 
-            if (armTicksToNs(tx1 - perf_log_start_tick) >= 5000000000ULL) {
-                perf_log_start_tick = tx1;
-                char perf_msg[160];
-                snprintf(perf_msg, sizeof(perf_msg),
-                         "[PERF] cap=%.1ffps (%.1fms) | net=%.1ffps (%.1fms) | size=%luKB",
-                         (double)atomic_load(&ctx->avg_fps_x100) / 100.0,
-                         (double)atomic_load(&ctx->last_cap_us) / 1000.0,
-                         (double)atomic_load(&ctx->net_fps_x100) / 100.0,
-                         (double)net_us / 1000.0,
-                         (unsigned long)(frame_size / 1024));
-                stream_write_log(perf_msg);
+                if (armTicksToNs(tx1 - perf_log_start_tick) >= 10000000000ULL) {
+                    perf_log_start_tick = tx1;
+                    char perf_msg[160];
+                    snprintf(perf_msg, sizeof(perf_msg),
+                             "[PERF] %ux%u @ %u kbps | enc=%.1ffps | net=%.1ffps | pkt=%uKB",
+                             (unsigned)atomic_load(&ctx->active_width),
+                             (unsigned)atomic_load(&ctx->active_height),
+                             (unsigned)(atomic_load(&ctx->target_bitrate_bps) / 1000u),
+                             (double)atomic_load(&ctx->enc_fps_x100) / 100.0,
+                             (double)atomic_load(&ctx->net_fps_x100) / 100.0,
+                             (unsigned)(pkt_size / 1024u));
+                    stream_write_log(perf_msg);
+                }
             }
         }
 
         atomic_store(&ctx->net_fps_x100, 0);
-        close(client_fd);
         atomic_store(&ctx->client_connected, false);
+        close(client_fd);
     }
+
+    free(tx_raw);
+    free(sps_tx);
 
     atomic_store(&ctx->net_listening, false);
     if (ctx->listen_fd >= 0) {

@@ -5,26 +5,13 @@
 #include <switch.h>
 #include "config.h"
 
-static const char* usb_speed_name(u8 sp) {
-    switch (sp) {
-        case 1:  return "Low";
-        case 2:  return "Full-12M";
-        case 3:  return "High-480M";
-        case 4:  return "Super-5G";
-        default: return "None";
-    }
-}
-
-static const char* usb_state_name(u8 st) {
+static const char* hook_state_name(u8 st) {
     switch (st) {
-        case 0:  return "Detached";
-        case 1:  return "Attached";
-        case 2:  return "Powered";
-        case 3:  return "Default";
-        case 4:  return "Address";
-        case 5:  return "Configured";
-        case 6:  return "Suspended";
-        default: return "Unknown";
+        case HOOK_STATE_IDLE:     return "STANDBY";
+        case HOOK_STATE_STARTING: return "STARTING";
+        case HOOK_STATE_ENCODING: return "ENCODING";
+        case HOOK_STATE_ERROR:    return "ERROR";
+        default:                  return "UNKNOWN";
     }
 }
 
@@ -41,7 +28,7 @@ int main(int argc, char* argv[]) {
     char ipStr[32];
     config_get_ip_str(ipStr, sizeof(ipStr));
 
-    const char* plugin_name = "stream-module";
+    const char* plugin_name = "OunceDVR-module";
     Service pluginSrv = {0};
     bool connected = false;
     Result openRc = config_open_plugin(&pluginSrv, plugin_name);
@@ -55,7 +42,7 @@ int main(int argc, char* argv[]) {
     }
 
     u64 lastPollTick = 0;
-    Caps2sStatus st = {0};
+    StreamStatus st = {0};
 
     while (appletMainLoop()) {
         padUpdate(&pad);
@@ -63,16 +50,6 @@ int main(int argc, char* argv[]) {
 
         if (kDown & HidNpadButton_Plus) {
             break;
-        }
-
-        // [A] Save latest frame to SD card (Cmd 1)
-        if ((kDown & HidNpadButton_A) && connected) {
-            Result saveRc = serviceDispatch(&pluginSrv, 1);
-            if (R_SUCCEEDED(saveRc)) {
-                snprintf(statusMsg, sizeof(statusMsg), "Saved sdmc:/switch/SimpleStreamer/logs/test_capture.jpg");
-            } else {
-                snprintf(statusMsg, sizeof(statusMsg), "Save failed: 0x%x", saveRc);
-            }
         }
 
         // [B] Toggle streaming on/off (Cmd 3)
@@ -95,17 +72,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // [L] Toggle USB device mode on/off (Cmd 5)
-        if ((kDown & HidNpadButton_L) && connected) {
-            Result usbRc = serviceDispatch(&pluginSrv, 5);
-            if (R_SUCCEEDED(usbRc)) {
-                snprintf(statusMsg, sizeof(statusMsg), "Toggled USB streaming.");
-            } else {
-                snprintf(statusMsg, sizeof(statusMsg), "USB toggle failed: 0x%x", usbRc);
-            }
-        }
-
-        // [X] Stop & exit background capture plugin (Cmd 2)
+        // [X] Stop & exit background plugin (Cmd 2)
         if ((kDown & HidNpadButton_X) && connected) {
             Result stopRc = serviceDispatch(&pluginSrv, 2);
             serviceClose(&pluginSrv);
@@ -126,7 +93,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Poll live telemetry (Cmd 0) every 250 ms
+        // poll live telemetry (Cmd 0) every 250 ms
         u64 nowTick = armGetSystemTick();
         if (connected && armTicksToNs(nowTick - lastPollTick) >= 250000000ULL) {
             lastPollTick = nowTick;
@@ -136,61 +103,53 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Render UI
+        // render UI
         consoleClear();
-        printf("=== SimpleStreamer Config & Status ===\n\n");
+        printf("=== OunceDVR Status ===\n\n");
         printf("Plugin IPC:  %s (open_rc: 0x%x)\n", connected ? "CONNECTED" : "DISCONNECTED", openRc);
 
         if (connected) {
-            bool running      = (st.flags & STATUS_FLAG_RUNNING) != 0;
-            bool stream_en    = (st.flags & STATUS_FLAG_STREAMING_ENABLED) != 0;
-            bool tcp_conn     = (st.flags & STATUS_FLAG_CLIENT_CONNECTED) != 0;
-            bool net_listen   = (st.flags & STATUS_FLAG_NET_LISTENING) != 0;
-            bool aud_listen   = (st.flags & STATUS_FLAG_AUDIO_LISTENING) != 0;
-            bool aud_en       = (st.flags & STATUS_FLAG_AUDIO_ENABLED) != 0;
-            bool aud_conn     = (st.flags & STATUS_FLAG_AUDIO_CLIENT_CONNECTED) != 0;
-            bool usb_en       = (st.flags & STATUS_FLAG_USB_ENABLED) != 0;
-            bool usb_active   = (st.flags & STATUS_FLAG_USB_ACTIVE) != 0;
-            bool usb_conn     = (st.flags & STATUS_FLAG_USB_CLIENT_CONNECTED) != 0;
+            bool running    = (st.flags & STATUS_FLAG_RUNNING) != 0;
+            bool stream_en  = (st.flags & STATUS_FLAG_STREAMING_ENABLED) != 0;
+            bool tcp_conn   = (st.flags & STATUS_FLAG_CLIENT_CONNECTED) != 0;
+            bool net_listen = (st.flags & STATUS_FLAG_NET_LISTENING) != 0;
+            bool aud_listen = (st.flags & STATUS_FLAG_AUDIO_LISTENING) != 0;
+            bool aud_en     = (st.flags & STATUS_FLAG_AUDIO_ENABLED) != 0;
+            bool aud_conn   = (st.flags & STATUS_FLAG_AUDIO_CLIENT_CONNECTED) != 0;
+            bool hook_conn  = (st.flags & STATUS_FLAG_HOOK_CONNECTED) != 0;
 
-            const char* cap_str = running ? "ACTIVE (Auto 1080p/720p JPEG)"
-                                          : (st.last_rc == 0 ? "STANDBY (caps2:s closed)" : "ERROR");
-            printf("Capture:     %s (caps2:s rc: 0x%x)\n", cap_str, st.last_rc);
-            printf("Live Speed:  %.2f FPS (Cap) | %.2f FPS (TCP) | %.2f FPS (USB)\n",
-                   (double)st.avg_fps_x100 / 100.0,
-                   (double)st.net_fps_x100 / 100.0,
-                   (double)st.usb_fps_x100 / 100.0);
-            printf("Frames:      %lu | Size: %lu bytes (%.1f KB)\n",
+            printf("Game Hook:   %s (%s | rc: 0x%x)\n",
+                   hook_conn ? "ATTACHED" : "WAITING FOR GAME",
+                   running ? "H.264 LIVE" : hook_state_name(st.hook_state),
+                   st.last_hook_rc);
+            printf("Video Cfg:   %ux%u @ %.1f Mbps (set from PC client)\n",
+                   (unsigned)(st.active_width ? st.active_width : 1920),
+                   (unsigned)(st.active_height ? st.active_height : 1080),
+                   (double)(st.target_bitrate_kbps ? st.target_bitrate_kbps : 12000) / 1000.0);
+            printf("Live Speed:  %.2f FPS (Enc) | %.2f FPS (TCP)\n",
+                   (double)st.enc_fps_x100 / 100.0,
+                   (double)st.net_fps_x100 / 100.0);
+            printf("Frames:      %lu | Last Pkt: %lu bytes (%.1f KB)\n",
                    st.frames_captured, st.last_frame_size, (double)st.last_frame_size / 1024.0);
-            printf("TCP Server:  %s (Port %u | Viewer: %s)\n",
+            printf("TCP Video:   %s (Port %u | Viewer: %s)\n",
                    net_listen ? "LISTENING" : "OFF",
                    st.stream_port ? st.stream_port : 8080,
                    tcp_conn ? "CONNECTED" : "WAITING");
-            printf("Audio:       %s (TCP 8081 %s/%s | rc: 0x%x)\n",
+            printf("TCP Audio:   %s (Port %u %s/%s | rc: 0x%x)\n",
                    aud_en ? "ENABLED" : "PAUSED",
+                   st.audio_port ? st.audio_port : 8081,
                    aud_listen ? "ON" : "OFF",
                    aud_conn ? "CONNECTED" : "WAITING",
                    st.audio_last_rc);
-            printf("USB (Bot-C): %s | %s (%s/%s | Viewer: %s | rc: 0x%x)\n",
-                   usb_en ? "ENABLED" : "DISABLED",
-                   usb_active ? "ACTIVE" : "OFF",
-                   usb_state_name(st.usb_state),
-                   usb_speed_name(st.usb_speed),
-                   usb_conn ? "CONNECTED" : "WAITING",
-                   st.usb_last_rc);
-            printf("\nWi-Fi CMD:   python cv2_client.py %s\n", ipStr);
-            printf("             python ffplay-client.py %s\n", ipStr);
-            printf("USB CMD:     python cv2_client.py --usb\n");
-            printf("             python ffplay-client.py --usb\n");
+            printf("\nPC Client:   python ffplay-client.py %s\n", ipStr);
+            printf("             python client-GUI.py\n");
             printf("Stream:      %s\n", stream_en ? "ENABLED" : "PAUSED");
         }
 
         printf("\n---------------------------------------\n");
         printf("Last Action: %s\n", statusMsg);
         printf("---------------------------------------\n\n");
-        printf("[A] Save Frame to SD (sdmc:/switch/SimpleStreamer/logs/test_capture.jpg)\n");
         printf("[B] Toggle Stream\n");
-        printf("[L] Toggle USB Stream (disable for Album USB copy)\n");
         printf("[R] Toggle Audio Stream\n");
         printf("[X] Stop Background Plugin (cannot reboot without reloading kaiHEN)\n");
         printf("[Y] Reconnect to Plugin\n");

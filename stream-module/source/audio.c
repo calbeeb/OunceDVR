@@ -304,7 +304,7 @@ Result audio_capture_open(AudioCaptureSession* s) {
         s->has_ev = true;
     }
 
-    audsmx_stream_set_name(&s->smx_stream, "OutputRecorder-0<=2ch48kQ15<=ScoopVideo|stream-module");
+    audsmx_stream_set_name(&s->smx_stream, "OutputRecorder-0<=2ch48kQ15<=ScoopVideo|OunceDVR");
 
     rc = auddmg_start_stream(&s->dmg_sess, AUDIO_DEVICE_NAME, s->stream_id);
     if (R_FAILED(rc)) goto fail;
@@ -371,7 +371,7 @@ size_t audio_capture_read_pcm(AudioCaptureSession* s, u8* out_pcm, u32 max_frame
     return copied;
 }
 
-static u32 audio_query_current_ip(CaptureContext* ctx) {
+static u32 audio_query_current_ip(StreamContext* ctx) {
     if (!atomic_load(&ctx->nifm_inited)) return 1;
     u32 ip = 0;
     if (R_FAILED(nifmGetCurrentIpAddress(&ip))) {
@@ -407,7 +407,7 @@ static int audio_create_tcp_listener(u16 port) {
 }
 
 void audio_thread_func(void* arg) {
-    CaptureContext* ctx = (CaptureContext*)arg;
+    StreamContext* ctx = (StreamContext*)arg;
     stream_write_log("audio_thread_func started.");
 
     u8* pkt_buf = (u8*)malloc(sizeof(TcpAudioHeader) + AUDIO_MAX_PKT_FRAMES * AUDIO_FRAME_BYTES);

@@ -1,208 +1,73 @@
-import array
+#!/usr/bin/env python3
+"""
+OunceDVR Client (FFplay)
+
+Usage:
+    python ffplay-client.py <SWITCH_IP> [--bitrate 12] [--port 8080] [--audio-port 8081] [--no-audio]
+"""
+
+import argparse
 import os
-import socket
-import struct
-import subprocess
 import sys
 import threading
 import time
 
-try:
-    import numpy as np
-except ImportError:
-    np = None
+from h264_player import (
+    DEFAULT_AUDIO_PORT,
+    DEFAULT_VIDEO_PORT,
+    H264StreamPlayer,
+    MAX_BITRATE_MBPS,
+    MIN_BITRATE_MBPS,
+    clamp_bitrate_mbps,
+)
 
-from usb_transport import UsbDriverError, UsbNotFoundError, open_usb_stream
-
-PORT = 8080
-AUDIO_PORT = 8081
-HDR_FMT = "<II"
-HDR_SIZE = struct.calcsize(HDR_FMT)
-STREAM_MAGIC = 0x5357324A  # "SW2J"
-AUDIO_MAGIC = 0x53573241   # "SW2A"
-MAX_FRAME_SIZE = 4 * 1024 * 1024
-MAX_AUDIO_PKT = 65536
 VOLUME_STEP = 5
+BITRATE_STEP = 2
 
 
-def recv_into_exact(sock, view, n):
-    pos = 0
-    while pos < n:
-        nbytes = sock.recv_into(view[pos:n], n - pos)
-        if nbytes == 0:
-            raise ConnectionResetError("Connection closed by Switch")
-        pos += nbytes
-
-
-class AudioPlayer:
-    def __init__(self):
-        self.muted = False
-        self.volume = 100
-        self.proc = None
-        self.missing_ffplay = False
-        self._lock = threading.Lock()
-        self._silence = bytes(MAX_AUDIO_PKT)
-
-    def adjust_volume(self, delta):
-        self.volume = max(0, min(100, self.volume + delta))
-        return self.volume
-
-    def _scale_pcm(self, view, pkt_size, vol):
-        if np is not None:
-            samples = np.frombuffer(view[:pkt_size], dtype=np.int16)
-            return ((samples.astype(np.int32) * vol) // 100).astype(np.int16).tobytes()
-        samples = array.array("h")
-        samples.frombytes(view[:pkt_size])
-        for i in range(len(samples)):
-            samples[i] = (samples[i] * vol) // 100
-        return samples.tobytes()
-
-    def _ensure_proc(self):
-        with self._lock:
-            if self.missing_ffplay:
-                return None
-            if self.proc is not None and self.proc.poll() is None:
-                return self.proc
-            try:
-                self.proc = subprocess.Popen(
-                    ["ffplay", "-nodisp", "-loglevel", "error",
-                     "-f", "s16le", "-ar", "48000", "-ac", "2",
-                     "-fflags", "nobuffer", "-flags", "low_delay",
-                     "-probesize", "32", "-analyzeduration", "0", "-i", "-"],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                return self.proc
-            except FileNotFoundError:
-                print("\n[Audio] ffplay not found in PATH; continuing with video only.", flush=True)
-                self.missing_ffplay = True
-                return None
-
-    def feed(self, pcm_view, pkt_size):
-        p = self._ensure_proc()
-        if p is None:
-            return False
-        vol = self.volume
-        if self.muted or vol <= 0:
-            out = self._silence[:pkt_size]
-        elif vol >= 100:
-            out = pcm_view[:pkt_size]
-        else:
-            out = self._scale_pcm(pcm_view, pkt_size, vol)
-        try:
-            p.stdin.write(out)
-            p.stdin.flush()
-            return True
-        except (BrokenPipeError, OSError):
-            self.stop()
-            return False
-
-    def stop(self):
-        with self._lock:
-            p = self.proc
-            self.proc = None
-        if p is not None:
-            try:
-                if p.stdin:
-                    p.stdin.close()
-            except Exception:
-                pass
-            if p.poll() is None:
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
-
-
-class TcpAudioReceiver:
-    def __init__(self, ip, port, audio_player):
-        self.ip = ip
-        self.port = port
-        self.audio_player = audio_player
-        self.running = True
-        self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
-
-    def _worker(self):
-        hdr_buf = bytearray(HDR_SIZE)
-        hdr_view = memoryview(hdr_buf)
-        pcm_buf = bytearray(MAX_AUDIO_PKT)
-        pcm_view = memoryview(pcm_buf)
-
-        while self.running:
-            sock = None
-            while self.running and sock is None:
-                try:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-                    s.settimeout(2.0)
-                    s.connect((self.ip, self.port))
-                    s.settimeout(5.0)
-                    sock = s
-                    print(f"\n[Audio] Connected to {self.ip}:{self.port} (48kHz stereo PCM)", flush=True)
-                except Exception:
-                    time.sleep(0.5)
-
-            if not self.running or sock is None:
-                break
-
-            try:
-                while self.running:
-                    recv_into_exact(sock, hdr_view, HDR_SIZE)
-                    magic, pkt_size = struct.unpack(HDR_FMT, hdr_buf)
-                    if magic != AUDIO_MAGIC or pkt_size == 0 or pkt_size > MAX_AUDIO_PKT:
-                        break
-                    recv_into_exact(sock, pcm_view, pkt_size)
-                    if not self.audio_player.feed(pcm_view, pkt_size):
-                        if self.audio_player.missing_ffplay:
-                            self.running = False
-                        break
-            except (ConnectionResetError, ConnectionError, BrokenPipeError, OSError, socket.timeout):
-                pass
-            finally:
-                self.audio_player.stop()
-                try:
-                    sock.close()
-                except Exception:
-                    pass
-
-    def stop(self):
-        self.running = False
-        self.audio_player.stop()
-
-
-def start_terminal_audio_keys(audio_player, stop_event):
-    if audio_player is None or not sys.stdin.isatty():
+def start_terminal_keys(player: H264StreamPlayer, stop_event: threading.Event):
+    if not sys.stdin.isatty():
         return None
 
     def _print_vol():
-        suffix = " (MUTED)" if audio_player.muted else ""
-        print(f"\n[Audio] Vol: {audio_player.volume}%{suffix}", flush=True)
+        if player.audio_player is None:
+            return
+        suffix = " (MUTED)" if player.audio_player.muted else ""
+        print(f"\n[Audio] Vol: {player.audio_player.volume}%{suffix}", flush=True)
+
+    def _handle_char(ch: str):
+        if ch in ("[", "-"):
+            br = player.adjustBitrate(-BITRATE_STEP)
+            print(f"\n[Video] Bitrate -> {br} Mbps (1080p60)", flush=True)
+        elif ch in ("]", "+", "="):
+            br = player.adjustBitrate(BITRATE_STEP)
+            print(f"\n[Video] Bitrate -> {br} Mbps (1080p60)", flush=True)
+        elif ch in ("m", "M") and player.audio_player is not None:
+            player.toggleMute()
+            _print_vol()
 
     def _worker():
         if os.name == "nt":
             import msvcrt
-            while not stop_event.is_set():
+            while not stop_event.is_set() and player.isRunning():
                 if not msvcrt.kbhit():
                     time.sleep(0.03)
                     continue
                 ch = msvcrt.getwch()
                 if ch in ("\x00", "\xe0"):
                     code = msvcrt.getwch()
-                    if code == "H":
-                        audio_player.adjust_volume(VOLUME_STEP)
+                    if code == "H" and player.audio_player is not None:
+                        player.adjustVolume(VOLUME_STEP)
                         _print_vol()
-                    elif code == "P":
-                        audio_player.adjust_volume(-VOLUME_STEP)
+                    elif code == "P" and player.audio_player is not None:
+                        player.adjustVolume(-VOLUME_STEP)
                         _print_vol()
-                elif ch in ("m", "M"):
-                    audio_player.muted = not audio_player.muted
-                    _print_vol()
                 elif ch == "\x03":
                     stop_event.set()
+                    player.quit()
                     break
+                else:
+                    _handle_char(ch)
         else:
             import select
             import termios
@@ -211,7 +76,7 @@ def start_terminal_audio_keys(audio_player, stop_event):
             old = termios.tcgetattr(fd)
             try:
                 tty.setcbreak(fd)
-                while not stop_event.is_set():
+                while not stop_event.is_set() and player.isRunning():
                     r, _, _ = select.select([sys.stdin], [], [], 0.05)
                     if not r:
                         continue
@@ -222,15 +87,14 @@ def start_terminal_audio_keys(audio_player, stop_event):
                             r3, _, _ = select.select([sys.stdin], [], [], 0.02)
                             if r3:
                                 code = sys.stdin.read(1)
-                                if code == "A":
-                                    audio_player.adjust_volume(VOLUME_STEP)
+                                if code == "A" and player.audio_player is not None:
+                                    player.adjustVolume(VOLUME_STEP)
                                     _print_vol()
-                                elif code == "B":
-                                    audio_player.adjust_volume(-VOLUME_STEP)
+                                elif code == "B" and player.audio_player is not None:
+                                    player.adjustVolume(-VOLUME_STEP)
                                     _print_vol()
-                    elif ch in ("m", "M"):
-                        audio_player.muted = not audio_player.muted
-                        _print_vol()
+                    else:
+                        _handle_char(ch)
             finally:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -239,191 +103,43 @@ def start_terminal_audio_keys(audio_player, stop_event):
     return t
 
 
-def launch_ffplay(title):
-    return subprocess.Popen(
-        ["ffplay", "-f", "mjpeg", "-fflags", "nobuffer", "-flags", "low_delay",
-         "-framedrop", "-probesize", "32", "-analyzeduration", "0", "-vf", "setpts=0",
-         "-window_title", title, "-i", "-"],
-        stdin=subprocess.PIPE,
-    )
-
-
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    no_audio = "--no-audio" in sys.argv[1:]
-    use_usb = "--usb" in sys.argv[1:]
+    parser = argparse.ArgumentParser(description="OunceDVR Client (FFplay)")
+    parser.add_argument("ip", help="Switch 2 IP address (e.g. 192.168.1.50)")
+    parser.add_argument("--bitrate", type=int, default=12, help=f"Initial bitrate in Mbps ({MIN_BITRATE_MBPS}-{MAX_BITRATE_MBPS}, default: 12)")
+    parser.add_argument("--port", type=int, default=DEFAULT_VIDEO_PORT, help=f"Video TCP port (default: {DEFAULT_VIDEO_PORT})")
+    parser.add_argument("--audio-port", type=int, default=DEFAULT_AUDIO_PORT, help=f"Audio TCP port (default: {DEFAULT_AUDIO_PORT})")
+    parser.add_argument("--no-audio", action="store_true", help="Disable audio streaming")
+    args = parser.parse_args()
 
-    if use_usb:
-        switch_ip = None
-    elif len(args) > 0:
-        switch_ip = args[0]
-    else:
-        raise ValueError("Provide the console's IP address (e.g. 'python ffplay-client.py 192.168.x.x') or pass '--usb'")
+    bitrate = clamp_bitrate_mbps(args.bitrate)
+    audio_desc = "OFF" if args.no_audio else f"port {args.audio_port}"
 
-    target_desc = "USB (bottom USB-C, 1209:BEEB)" if use_usb else f"{switch_ip}:{PORT}"
-    audio_desc = "OFF" if no_audio else ("USB muxed" if use_usb else f"port {AUDIO_PORT}")
-    print("==================================================", flush=True)
-    print("     Switch 2 Live Stream Client (FFplay)         ", flush=True)
-    print("==================================================", flush=True)
-    print(f"Target: {target_desc} (Audio: {audio_desc})")
-    print("Controls: Close ffplay window or Ctrl+C to quit | Terminal [Up/Down] Volume +-5% | [M] Mute\n", flush=True)
+    print("OunceDVR Client (FFplay)\n", flush=True)
+    print(f"Target:   {args.ip}:{args.port} (Audio: {audio_desc})", flush=True)
+    print(f"Video:    1080p60 @ {bitrate} Mbps", flush=True)
+    print("Controls: [- / +] Bitrate +-2 Mbps | [Up / Down] Volume +-5% | [M] Mute | Ctrl+C Quit\n", flush=True)
 
-    ffplay = None
-    audio_player = None if no_audio else AudioPlayer()
-    tcp_audio_rx = None if (use_usb or audio_player is None) else TcpAudioReceiver(switch_ip, AUDIO_PORT, audio_player)
-    key_stop = threading.Event()
-    start_terminal_audio_keys(audio_player, key_stop)
-    running = True
-    hdr_buf = bytearray(HDR_SIZE)
-    hdr_view = memoryview(hdr_buf)
-    frame_buf = bytearray(MAX_FRAME_SIZE)
-    frame_view = memoryview(frame_buf)
-    pcm_buf = bytearray(MAX_AUDIO_PKT)
-    pcm_view = memoryview(pcm_buf)
+    player = H264StreamPlayer(
+        host=args.ip,
+        port=args.port,
+        audio=not args.no_audio,
+        audio_port=args.audio_port,
+        bitrate_mbps=bitrate,
+        verbose=True,
+    )
+    stop_event = threading.Event()
+    player.start()
+    start_terminal_keys(player, stop_event)
 
     try:
-        while running and not key_stop.is_set():
-            sock = None
-            usb_dev = None
-            attempt = 0
-            last_driver_warn = 0.0
-
-            while running and not key_stop.is_set() and sock is None and usb_dev is None:
-                attempt += 1
-                if use_usb:
-                    try:
-                        if attempt == 1:
-                            print("Connecting to Switch 2 over USB (bottom USB-C)...", end="", flush=True)
-                        else:
-                            print(".", end="", flush=True)
-                        usb_dev = open_usb_stream(want_video=True, want_audio=not no_audio, timeout_ms=3000)
-                        print(f" Connected! (maxPkt={usb_dev.max_pkt_in}B) [Attempt {attempt}]", flush=True)
-                    except UsbDriverError as e:
-                        now = time.time()
-                        if now - last_driver_warn >= 5.0:
-                            print(f"\n[USB Driver] {e}", flush=True)
-                            last_driver_warn = now
-                        time.sleep(0.5)
-                    except (UsbNotFoundError, Exception):
-                        time.sleep(0.5)
-                else:
-                    try:
-                        if attempt == 1:
-                            print(f"Connecting to Switch 2 ({switch_ip}:{PORT})...", end="", flush=True)
-                        else:
-                            print(".", end="", flush=True)
-
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-                        s.settimeout(2.0)
-                        s.connect((switch_ip, PORT))
-                        s.settimeout(10.0)
-                        sock = s
-                        print(f" Connected! [Attempt {attempt}]", flush=True)
-                    except Exception:
-                        time.sleep(0.5)
-
-            if not running or key_stop.is_set() or (sock is None and usb_dev is None):
-                break
-
-            if ffplay is None or ffplay.poll() is not None:
-                title = "Switch 2 Stream (ffplay USB)" if use_usb else "Switch 2 Stream (ffplay)"
-                ffplay = launch_ffplay(title)
-
-            stat_time = time.time()
-            ok_frames = 0
-            total_bytes = 0
-            last_frame_size = 0
-
-            try:
-                while running and not key_stop.is_set() and ffplay.poll() is None:
-                    try:
-                        if use_usb:
-                            usb_dev.read_into_exact(hdr_buf, HDR_SIZE)
-                        else:
-                            recv_into_exact(sock, hdr_view, HDR_SIZE)
-                    except (ConnectionResetError, ConnectionError, OSError, socket.timeout) as e:
-                        print(f"\n[Connection interrupted: {e}. Reconnecting...]", flush=True)
-                        break
-
-                    magic, pkt_size = struct.unpack(HDR_FMT, hdr_buf)
-
-                    if magic == AUDIO_MAGIC and use_usb:
-                        if pkt_size == 0 or pkt_size > MAX_AUDIO_PKT:
-                            print(f"\n[USB invalid audio size={pkt_size}]", flush=True)
-                            break
-                        try:
-                            usb_dev.read_into_exact(pcm_buf, pkt_size)
-                        except (ConnectionResetError, ConnectionError, OSError) as e:
-                            print(f"\n[USB interrupted during audio: {e}. Reconnecting...]", flush=True)
-                            break
-                        if audio_player is not None:
-                            audio_player.feed(pcm_view, pkt_size)
-                        continue
-
-                    if magic != STREAM_MAGIC or pkt_size == 0 or pkt_size > MAX_FRAME_SIZE:
-                        if use_usb:
-                            print(f"\n[USB sync lost: magic=0x{magic:08x}, size={pkt_size}]", flush=True)
-                            break
-                        continue
-
-                    try:
-                        if use_usb:
-                            usb_dev.read_into_exact(frame_buf, pkt_size)
-                        else:
-                            recv_into_exact(sock, frame_view, pkt_size)
-                    except (ConnectionResetError, ConnectionError, OSError, socket.timeout) as e:
-                        print(f"\n[Connection interrupted during payload: {e}. Reconnecting...]", flush=True)
-                        break
-
-                    try:
-                        ffplay.stdin.write(frame_view[:pkt_size])
-                        ffplay.stdin.flush()
-                        ok_frames += 1
-                        total_bytes += pkt_size
-                        last_frame_size = pkt_size
-                    except (BrokenPipeError, IOError):
-                        print("\nffplay window closed by user.", flush=True)
-                        running = False
-                        break
-
-                    now = time.time()
-                    elapsed = now - stat_time
-                    if elapsed >= 1.0:
-                        fps = ok_frames / elapsed
-                        mbps = (total_bytes * 8) / (elapsed * 1_000_000)
-                        tag = "USB" if use_usb else "Wi-Fi"
-                        print(f"PC Receiver ({tag}): {fps:.1f} FPS | Frame: {last_frame_size / 1024:.1f} KB | Bitrate: {mbps:.1f} Mbps", flush=True)
-                        ok_frames = 0
-                        total_bytes = 0
-                        stat_time = now
-            finally:
-                if sock:
-                    try:
-                        sock.close()
-                    except Exception:
-                        pass
-                if usb_dev:
-                    if audio_player is not None:
-                        audio_player.stop()
-                    try:
-                        usb_dev.close(send_stop=not running or key_stop.is_set())
-                    except Exception:
-                        pass
+        while player.isRunning() and not stop_event.is_set():
+            time.sleep(0.1)
     except KeyboardInterrupt:
         print("\nInterrupted by user, shutting down...", flush=True)
     finally:
-        key_stop.set()
-        if tcp_audio_rx is not None:
-            tcp_audio_rx.stop()
-        if audio_player is not None:
-            audio_player.stop()
-        if ffplay and ffplay.poll() is None:
-            try:
-                ffplay.terminate()
-            except Exception:
-                pass
+        stop_event.set()
+        player.quit()
         print("Stream client closed.", flush=True)
 
 

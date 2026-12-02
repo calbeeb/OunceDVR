@@ -3,13 +3,13 @@ ifeq ($(strip $(DEVKITPRO)),)
 $(error "Please set DEVKITPRO in your environment")
 endif
 
-TARGET := stream-conf
+TARGET := OunceDVR-config
 BUILD := build
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 include $(DEVKITPRO)/libounce/switch2_cpu.mk
 
-APP_VERSION := 0.4.0
-APP_TITLE   := SimpleStreamer
+APP_VERSION := 0.5.0
+APP_TITLE   := OunceDVR Config
 APP_AUTHOR  := calbeeb
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE

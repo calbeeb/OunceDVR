@@ -11,12 +11,16 @@ size_t __nx_heap_size = 0x1000000; // 16 MB (4 MB H.264 ring + ~2.5 MB BSD + aud
 void __appInit(void) {}
 void __appExit(void) {}
 
+static Mutex s_log_mutex;
+
 void stream_write_log(const char* msg) {
+    mutexLock(&s_log_mutex);
     FILE* f = fopen(STREAM_LOG_PATH, "a");
     if (f) {
         fprintf(f, "%s\n", msg);
         fclose(f);
     }
+    mutexUnlock(&s_log_mutex);
 }
 
 static bool create_tuned_thread(Thread* t, ThreadFunc func, void* arg,
@@ -37,6 +41,8 @@ static bool create_tuned_thread(Thread* t, ThreadFunc func, void* arg,
 }
 
 int main(void) {
+    mutexInit(&s_log_mutex);
+
     Handle ready = INVALID_HANDLE;
     Handle control_session = INVALID_HANDLE;
     Result rc = pluginRuntimeInitializeWithService(&ready, &control_session);
@@ -45,15 +51,17 @@ int main(void) {
     bool fs_inited = R_SUCCEEDED(fsInitialize());
     bool sd_mounted = fs_inited && R_SUCCEEDED(fsdevMountSdmc());
 
+    // keep bsd:u session count and TransferMemory small (~616 KB, 2 sessions) so online
+    // games (splatoon 3) don't exhaust bsdsockets Sf_Hipc sessions (2011-0102).
     static const SocketInitConfig sock_cfg = {
-        .tcp_tx_buf_size     = 0x40000,  // 256 KB TX socket buffer (enough for <=25 Mbps H.264)
-        .tcp_rx_buf_size     = 0x10000,  // 64 KB RX socket buffer (for client control packets)
-        .tcp_tx_buf_max_size = 0x100000, // 1 MB max TX TransferMemory pool
-        .tcp_rx_buf_max_size = 0x40000,  // 256 KB max RX TransferMemory pool
+        .tcp_tx_buf_size     = 0x40000, // 256 KB TX buffer (holds ~85 ms @ 24 Mbps H.264)
+        .tcp_rx_buf_size     = 0x8000,  // 32 KB RX buffer (16-byte SW2C control packets)
+        .tcp_tx_buf_max_size = 0x40000,
+        .tcp_rx_buf_max_size = 0x8000,
         .udp_tx_buf_size     = 0x2400,
-        .udp_rx_buf_size     = 0xA500,
-        .sb_efficiency       = 4,
-        .num_bsd_sessions    = 6,
+        .udp_rx_buf_size     = 0x2400,
+        .sb_efficiency       = 2,
+        .num_bsd_sessions    = 2,       // 1 for video thread + 1 for audio thread
         .bsd_service_type    = BsdServiceType_User,
     };
     Result sock_rc = socketInitialize(&sock_cfg);

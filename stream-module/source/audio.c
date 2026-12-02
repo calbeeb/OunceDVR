@@ -382,7 +382,16 @@ static u32 audio_query_current_ip(StreamContext* ctx) {
 
 static int audio_create_tcp_listener(u16 port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        static u32 err_cnt = 0;
+        if ((err_cnt++ % 10u) == 0u) {
+            char err_msg[128];
+            snprintf(err_msg, sizeof(err_msg), "Audio socket() failed: errno=%d bsd_rc=0x%x",
+                     errno, socketGetLastResult());
+            stream_write_log(err_msg);
+        }
+        return -1;
+    }
 
     int reuse = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));

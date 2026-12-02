@@ -66,13 +66,28 @@ static u32 query_current_ip(StreamContext* ctx) {
 }
 
 static int create_tcp_listener(u16 port, const char* tag) {
+    static int last_sock_err = 0;
+    static Result last_bsd_rc = 0;
+    static u32 sock_err_streak = 0;
+
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        char err_msg[128];
-        snprintf(err_msg, sizeof(err_msg), "%s socket() failed: errno=%d", tag, errno);
-        stream_write_log(err_msg);
+        int err = errno;
+        Result bsd_rc = socketGetLastResult();
+        if (err != last_sock_err || bsd_rc != last_bsd_rc || (sock_err_streak % 10u) == 0u) {
+            char err_msg[128];
+            snprintf(err_msg, sizeof(err_msg), "%s socket() failed: errno=%d bsd_rc=0x%x (streak=%u)",
+                     tag, err, bsd_rc, sock_err_streak + 1u);
+            stream_write_log(err_msg);
+            last_sock_err = err;
+            last_bsd_rc = bsd_rc;
+        }
+        sock_err_streak++;
         return -1;
     }
+    sock_err_streak = 0;
+    last_sock_err = 0;
+    last_bsd_rc = 0;
 
     int reuse = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));

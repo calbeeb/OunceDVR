@@ -825,8 +825,10 @@ static void ctrl_thread_main(void* arg) {
             } else if (strncmp(line, "RES ", 4) == 0) {
                 int r = atoi(line + 4);
                 bool want_720 = (r <= 720);
+                mutexLock(&g_settings_mtx);
                 atomic_store(&g_mjpeg_720p, want_720);
                 s2_mark_settings_dirty();
+                mutexUnlock(&g_settings_mtx);
                 const char* resp = want_720 ? "OK RES=720\n" : "OK RES=1080\n";
                 tcp_send_all(cli, resp, strlen(resp));
                 poc_log("[CTRL] set Home tiles res=%s", want_720 ? "720p" : "1080p");
@@ -834,17 +836,21 @@ static void ctrl_thread_main(void* arg) {
                 int mbps = atoi(line + 8);
                 if (mbps < 2)   mbps = 2;
                 if (mbps > 100) mbps = 100;
+                mutexLock(&g_settings_mtx);
                 s2_wifi_reset_stepdown();
                 s2_set_bitrate_mbps((u32)mbps);
                 s2_mark_settings_dirty();
+                mutexUnlock(&g_settings_mtx);
                 char resp[32];
                 snprintf(resp, sizeof(resp), "OK BITRATE=%d\n", mbps);
                 tcp_send_all(cli, resp, strlen(resp));
                 poc_log("[CTRL] set H264 bitrate=%d Mbps", mbps);
             } else if (strncmp(line, "USB ", 4) == 0) {
                 bool want_usb = (atoi(line + 4) != 0);
+                mutexLock(&g_settings_mtx);
                 atomic_store(&g_usb_enabled, want_usb);
                 s2_mark_settings_dirty();
+                mutexUnlock(&g_settings_mtx);
                 const char* resp = want_usb ? "OK USB=1\n" : "OK USB=0\n";
                 tcp_send_all(cli, resp, strlen(resp));
                 poc_log("[CTRL] set USB=%d", want_usb ? 1 : 0);
@@ -1304,8 +1310,8 @@ static Result s2_relay_enqueue_h264(u16 flags, u16 w, u16 h, const void* data, s
     }
     if (s->ready_slot >= 0) {
         mutexUnlock(&s->mtx);
-        if (is_wifi) s2_wifi_note_wait(wait_ns, wait_end, true);
         mutexUnlock(&g_active_sender_mtx);
+        if (is_wifi) s2_wifi_note_wait(wait_ns, wait_end, true);
         return MAKERESULT(Module_Libnx, LibnxError_Timeout);
     }
 
@@ -1328,13 +1334,13 @@ static Result s2_relay_enqueue_h264(u16 flags, u16 w, u16 h, const void* data, s
     atomic_store(&g_last_game_pkt_ns, wait_end);
     condvarWakeOne(&s->cv);
     mutexUnlock(&s->mtx);
+    mutexUnlock(&g_active_sender_mtx);
 
-    /* Auto-stepdown active Wi-Fi H.264 bitrate on sustained TCP backpressure (never touches USB-C or saved INI) */
+    /* Auto-stepdown active Wi-Fi H.264 bitrate on sustained TCP backpressure (never touches USB-C or saved INI).
+     * Run strictly after unlocking g_active_sender_mtx so poc_log() / g_nv12_mtx never stall teardown/shutdown. */
     if (is_wifi) {
         s2_wifi_note_wait(wait_ns, wait_end, false);
     }
-
-    mutexUnlock(&g_active_sender_mtx);
     return 0;
 }
 
@@ -2709,9 +2715,17 @@ cleanup:
 }
 
 static void stream_home_mjpeg(int client_fd, bool is_usb) {
+    /* Signal TCP precedence and stop any active USB session BEFORE waiting on g_stream_session_mtx,
+     * preventing a USB-C -> Wi-Fi switch deadlock where USB holds the session lock forever. */
+    if (!is_usb) {
+        atomic_store(&g_tcp_viewer_active, true);
+        s2_usb_stop_session();
+    }
     mutexLock(&g_stream_session_mtx);
     u32 usb_gen = 0u;
-    if (is_usb && (!s2_usb_get_streaming_gen(&usb_gen) || !atomic_load(&g_usb_want_video))) {
+    if (is_usb && (atomic_load(&g_tcp_viewer_active) ||
+                   !s2_usb_get_streaming_gen(&usb_gen) ||
+                   !atomic_load(&g_usb_want_video))) {
         mutexUnlock(&g_stream_session_mtx);
         return;
     }
@@ -2729,6 +2743,7 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
     for (int i = 0; i < 2; i++) sender.buf[i] = (u8*)aligned_alloc(0x1000, S2_SEND_BUF_SZ);
     if (!sender.buf[0] || !sender.buf[1]) {
         for (int i = 0; i < 2; i++) free(sender.buf[i]);
+        if (!is_usb) atomic_store(&g_tcp_viewer_active, false);
         mutexUnlock(&g_stream_session_mtx);
         return;
     }
@@ -2736,6 +2751,7 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
     Thread send_thr;
     if (!s2_spawn_thread(&send_thr, async_sender_main, &sender, 0x10000, 0x2e, -2)) {
         for (int i = 0; i < 2; i++) free(sender.buf[i]);
+        if (!is_usb) atomic_store(&g_tcp_viewer_active, false);
         mutexUnlock(&g_stream_session_mtx);
         return;
     }
@@ -2755,7 +2771,6 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
     mutexLock(&g_active_sender_mtx);
     g_active_sender = &sender;
     atomic_store(&g_viewer_active, 1u);
-    if (!is_usb) atomic_store(&g_tcp_viewer_active, true);
     mutexUnlock(&g_active_sender_mtx);
 
     while (atomic_load(&g_running) && (!is_usb || s2_usb_is_streaming_gen(sender.usb_gen))) {
@@ -2978,16 +2993,20 @@ static void usb_ctrl_thread_main(void* arg) {
                         poc_log("[USB] STOP received");
                     } else if (pkt.magic == S2_USB_CMD_RES) {
                         bool want_720 = (pkt.arg <= 720u);
+                        mutexLock(&g_settings_mtx);
                         atomic_store(&g_mjpeg_720p, want_720);
                         s2_mark_settings_dirty();
+                        mutexUnlock(&g_settings_mtx);
                         poc_log("[USB] set Home tiles res=%s", want_720 ? "720p" : "1080p");
                     } else if (pkt.magic == S2_USB_CMD_BRAT) {
                         u32 mbps = pkt.arg;
                         if (mbps < 2u)   mbps = 2u;
                         if (mbps > 100u) mbps = 100u;
+                        mutexLock(&g_settings_mtx);
                         s2_wifi_reset_stepdown();
                         u32 gen = s2_set_bitrate_mbps(mbps);
                         s2_mark_settings_dirty();
+                        mutexUnlock(&g_settings_mtx);
                         poc_log("[USB] set H264 bitrate=%u Mbps (gen=%u)", mbps, gen);
                     }
                 }
@@ -3063,6 +3082,11 @@ static void audio_thread_main(void* arg) {
 
             S2AudioSession sess;
             Result arc = s2_scoop_try_open(&sess);
+            for (int w = 0; w < 15 && arc == MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized) &&
+                 atomic_load(&g_running); w++) {
+                s2_sleep_ms(20u);
+                arc = s2_scoop_try_open(&sess);
+            }
             if (R_FAILED(arc)) {
                 poc_log("[AUDIO] ScoopVideo open failed rc=0x%x", arc);
                 mutexLock(&g_srv_fd_mtx);

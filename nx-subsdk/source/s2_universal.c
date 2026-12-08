@@ -1590,6 +1590,12 @@ static bool recover_from_suspend_in_place(void* tls, Handle enc_svc, u8* out_buf
         *out_fail_stage = "SUSP_DRAIN";
         return false;
     }
+    /* Require cached SPS/PPS before in-place resume; if missing, force fresh cold 0081 CSD+IDR */
+    if (g_csd_len == 0) {
+        *out_fast_retry = true;
+        *out_fail_stage = "SUSP_NO_CSD";
+        return false;
+    }
     u32 viewer_active = 0u;
     if (R_FAILED(relay_poll_viewer(&viewer_active)) || viewer_active == 0u) {
         *out_fail_stage = "VIEWER_DISC";

@@ -147,7 +147,8 @@ static u32 queryGsvHandle() {
 }
 
 static void stopEncoderAndWait() {
-    for (int i = 0; i < 500 && s_EncRunning.load(std::memory_order_seq_cst) != 0u; i++) {
+    /* 800 ms cap covers stream-module's 600 ms Wi-Fi enqueue wait + graceful 0081/TMEM teardown */
+    for (int i = 0; i < 800 && s_EncRunning.load(std::memory_order_seq_cst) != 0u; i++) {
         mkwSleepMs(1u);
     }
 }
@@ -308,6 +309,12 @@ static bool recoverFromSuspendInPlace(RelayStreamCtx& sc, u32& active_bitrate, u
         return false;
     }
 
+    /* Require cached SPS/PPS before in-place resume; if missing, force fresh cold 0081 CSD+IDR */
+    if (s_CsdLen == 0) {
+        out_fast_retry = true;
+        return false;
+    }
+
     /* (d) Confirm viewer is still connected (if disconnected while suspended, tear down & release TMEM) */
     u32 viewer_active = 0u;
     if (s2RelayPollViewer(&viewer_active) != 0u || viewer_active == 0u) {
@@ -458,6 +465,23 @@ static StreamExit streamToRelay(u32 gsv) {
                rrc == MAKERESULT(Module_Libnx, LibnxError_IoError) ||
                rrc == MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen + 1); /* LibnxError_Timeout (49) */
     };
+    auto classifyPktError = [&]() {
+        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocusUncached()) {
+            clean_disconnect = true;
+            return;
+        }
+        if (sc.last_relay_rc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized) ||
+            sc.last_relay_rc == MAKERESULT(Module_Libnx, LibnxError_IoError)) {
+            u32 va = 0u;
+            if (s2RelayPollViewer(&va) == 0u && va == 0u) {
+                clean_disconnect = true;
+                return;
+            }
+        }
+        if (isTransientRelayRc(sc.last_relay_rc)) {
+            fast_retry = true;
+        }
+    };
 
     while (!s_Enc.pkt_error &&
            s_Exiting.load(std::memory_order_acquire) == 0u) {
@@ -497,7 +521,7 @@ static StreamExit streamToRelay(u32 gsv) {
             break;
         }
         if (s_Enc.pkt_error) {
-            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            classifyPktError();
             break;
         }
         if (!isAppInFocus()) { clean_disconnect = true; break; }
@@ -597,7 +621,7 @@ static StreamExit streamToRelay(u32 gsv) {
                 break;
             }
             if (s_Enc.pkt_error) {
-                if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+                classifyPktError();
                 break;
             }
             if (!isAppInFocus()) { clean_disconnect = true; break; }
@@ -620,7 +644,7 @@ static StreamExit streamToRelay(u32 gsv) {
             break;
         }
         if (s_Enc.pkt_error) {
-            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            classifyPktError();
             break;
         }
         if (!isAppInFocus()) { clean_disconnect = true; break; }
@@ -651,7 +675,7 @@ static StreamExit streamToRelay(u32 gsv) {
             break;
         }
         if (s_Enc.pkt_error) {
-            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            classifyPktError();
             break;
         }
         if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
@@ -727,7 +751,7 @@ static StreamExit streamToRelay(u32 gsv) {
             break;
         }
         if (s_Enc.pkt_error) {
-            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            classifyPktError();
             break;
         }
         if (!isAppInFocus()) { clean_disconnect = true; break; }
@@ -739,7 +763,7 @@ static StreamExit streamToRelay(u32 gsv) {
     if (tmem_work != INVALID_HANDLE) svcCloseHandle(tmem_work);
     if (tmem_pool != INVALID_HANDLE) svcCloseHandle(tmem_pool);
     s2RelayReleaseTmem();
-    if (!clean_disconnect) {
+    if (!clean_disconnect && s_Exiting.load(std::memory_order_acquire) == 0u) {
         logStatus(fast_retry ? "FAST_RETRY" : (sc.suspended ? "SUSPENDED" : (res_mismatch ? "RES_MISMATCH" : "STREAM_STOPPING")));
     }
     s_EncRunning.store(0u, std::memory_order_seq_cst);

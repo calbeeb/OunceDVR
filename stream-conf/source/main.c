@@ -1343,6 +1343,9 @@ int main(int argc, char* argv[]) {
                 if (R_SUCCEEDED(open_streamer_plugin(&srv))) {
                     connected = true;
                     settings_loaded = R_SUCCEEDED(serviceDispatchOut(&srv, S2_RELAY_CMD_GET_SETTINGS, cfg));
+                    if (settings_loaded) {
+                        br_idx = find_bitrate_idx(cfg.bitrate_mbps);
+                    }
                 }
                 snprintf(status, sizeof(status), "%s", err_msg);
                 status_kind = STATUS_ERR;
@@ -1407,6 +1410,9 @@ int main(int argc, char* argv[]) {
                         if (R_SUCCEEDED(open_streamer_plugin(&srv))) {
                             connected = true;
                             settings_loaded = R_SUCCEEDED(serviceDispatchOut(&srv, S2_RELAY_CMD_GET_SETTINGS, cfg));
+                            if (settings_loaded) {
+                                br_idx = find_bitrate_idx(cfg.bitrate_mbps);
+                            }
                         }
                         snprintf(status, sizeof(status), "%s", err_msg);
                         status_kind = STATUS_ERR;
@@ -1454,19 +1460,26 @@ int main(int argc, char* argv[]) {
                 status_kind = STATUS_ERR;
             }
             dirty = true;
-        } else if (connected && settings_loaded) {
+        } else if (connected) {
             u64 now_ns = armTicksToNs(armGetSystemTick());
             if (now_ns - last_refresh_ns >= 500000000ULL) {
                 last_refresh_ns = now_ns;
                 S2RelaySettings live = {0};
                 Result lrc = serviceDispatchOut(&srv, S2_RELAY_CMD_GET_SETTINGS, live);
                 if (R_SUCCEEDED(lrc)) {
-                    if (live.usb_state != cfg.usb_state ||
+                    if (!settings_loaded ||
+                        live.usb_state != cfg.usb_state ||
                         live.usb_enabled != cfg.usb_enabled ||
                         live.home_720p != cfg.home_720p ||
                         live.bitrate_mbps != cfg.bitrate_mbps) {
+                        bool was_loaded = settings_loaded;
                         cfg = live;
                         br_idx = find_bitrate_idx(cfg.bitrate_mbps);
+                        settings_loaded = true;
+                        if (!was_loaded) {
+                            status_kind = STATUS_OK;
+                            snprintf(status, sizeof(status), "Connected - settings synced.");
+                        }
                         dirty = true;
                     }
                 } else if (lrc == KERNELRESULT(ConnectionClosed)) {

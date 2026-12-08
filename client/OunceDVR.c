@@ -31,6 +31,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 typedef SOCKET sock_t;
 #define INVALID_SOCK INVALID_SOCKET
@@ -268,6 +269,49 @@ static sock_t open_tcp_client(const char* host, uint16_t port, int rcvbuf_bytes,
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
             setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&one, sizeof(one));
+#ifdef _WIN32
+            {
+                struct tcp_keepalive ka;
+                ka.onoff             = 1;
+                ka.keepalivetime     = 5000;
+                ka.keepaliveinterval = 2000;
+                DWORD bytes_ret = 0;
+                (void)WSAIoctl(fd, SIO_KEEPALIVE_VALS, &ka, (DWORD)sizeof(ka),
+                               NULL, 0, &bytes_ret, NULL, NULL);
+            }
+#elif defined(__APPLE__)
+            {
+                int keepidle = 5, keepintvl = 2, keepcnt = 3;
+#ifdef TCP_KEEPALIVE
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepidle, sizeof(keepidle));
+#endif
+#ifdef TCP_KEEPINTVL
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+#endif
+#ifdef TCP_KEEPCNT
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+#endif
+                (void)keepidle;
+                (void)keepintvl;
+                (void)keepcnt;
+            }
+#else
+            {
+                int keepidle = 5, keepintvl = 2, keepcnt = 3;
+#ifdef TCP_KEEPIDLE
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+#endif
+#ifdef TCP_KEEPINTVL
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+#endif
+#ifdef TCP_KEEPCNT
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+#endif
+                (void)keepidle;
+                (void)keepintvl;
+                (void)keepcnt;
+            }
+#endif
             connected_fd = fd;
             break;
         }
@@ -278,10 +322,14 @@ static sock_t open_tcp_client(const char* host, uint16_t port, int rcvbuf_bytes,
     return connected_fd;
 }
 
-static bool recv_exact(sock_t fd, uint8_t* dst, size_t len, SDL_atomic_t* running, int idle_timeout_ms) {
+static bool recv_exact(sock_t fd, uint8_t* dst, size_t len, SDL_atomic_t* running,
+                       int idle_timeout_ms, SDL_atomic_t* cancel_gen, int expected_gen) {
     size_t got = 0;
     int idle_ms = 0;
     while (got < len && SDL_AtomicGet(running) != 0) {
+        if (cancel_gen && SDL_AtomicGet(cancel_gen) != expected_gen) {
+            return false;
+        }
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
@@ -558,6 +606,7 @@ typedef struct {
     char         status_msg[256];
     char         title[160];
     SDL_atomic_t wakeup_pending;
+    SDL_atomic_t video_reconnect_gen;
 } FrameStore;
 
 static void framestore_signal_wakeup(FrameStore* fs) {
@@ -943,6 +992,8 @@ static int SDLCALL audio_thread_fn(void* varg) {
     size_t pcm_cap = 0;
 
     while (SDL_AtomicGet(a->running) != 0) {
+        SDL_atomic_t* vgen_ptr = a->store ? &a->store->video_reconnect_gen : NULL;
+        int seen_vgen = vgen_ptr ? SDL_AtomicGet(vgen_ptr) : 0;
         sock_t fd = open_tcp_client(a->host, a->port, 128 * 1024, a->running);
         if (fd == INVALID_SOCK) {
             interruptible_sleep(a->running, 500);
@@ -950,8 +1001,9 @@ static int SDLCALL audio_thread_fn(void* varg) {
         }
         audio_flush_ring(a->audio);
         while (SDL_AtomicGet(a->running) != 0) {
-            /* No idle timeout waiting for the next SW2A header so silent menus don't churn :9092 */
-            if (!recv_exact(fd, hdr, 8, a->running, 0)) break;
+            /* No idle timeout waiting for the next SW2A header so silent menus don't churn :9092;
+               cancel_gen wakes immediately if :9091 detects a half-open drop or hot-restart. */
+            if (!recv_exact(fd, hdr, 8, a->running, 0, vgen_ptr, seen_vgen)) break;
             uint32_t magic = rd_u32le(hdr);
             uint32_t plen  = rd_u32le(hdr + 4);
             if (magic != SW2A_MAGIC || plen == 0 || plen > 256u * 1024u) break;
@@ -961,7 +1013,7 @@ static int SDLCALL audio_thread_fn(void* varg) {
                 pcm = nb;
                 pcm_cap = plen;
             }
-            if (!recv_exact(fd, pcm, plen, a->running, TCP_IDLE_TIMEOUT_MS)) break;
+            if (!recv_exact(fd, pcm, plen, a->running, TCP_IDLE_TIMEOUT_MS, vgen_ptr, seen_vgen)) break;
             audio_push_pcm(a->audio, pcm, plen);
         }
         CLOSE_SOCK(fd);
@@ -1051,7 +1103,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
     }
 
     if (codec == CODEC_H264) {
-        bool feed_only_csd = false;
+        bool feed_only_csd = ((flags & 2u) != 0u) && ((flags & 1u) == 0u);
         bool need_idr = (!vs->h264.ctx) || vs->h264.need_idr;
         if (need_idr) {
             bool has_idr = false, has_csd = false;
@@ -1074,6 +1126,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
             }
             if (has_idr) {
                 vs->h264.need_idr = false;
+                feed_only_csd = false;
             } else {
                 feed_only_csd = true;
             }
@@ -1161,8 +1214,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
     if (codec == CODEC_DELTA_TILE && vs->need_full_tile) {
         bool full_flag = (flags & 1u) != 0u;
         bool near_full = (plen >= 8u && rd_u16le(payload) >= 44u);
-        bool timed_out = (vs->canvas && vs->can_w == w && vs->can_h == h &&
-                          vs->freq > 0.0 && vs->need_full_tile_since != 0u &&
+        bool timed_out = (vs->freq > 0.0 && vs->need_full_tile_since != 0u &&
                           ((double)(SDL_GetPerformanceCounter() - vs->need_full_tile_since) / vs->freq) >= 0.5);
         if (!full_flag && !near_full && !timed_out) {
             return true;
@@ -1361,6 +1413,7 @@ static int SDLCALL video_thread_fn(void* varg) {
     uint8_t* payload = NULL;
     size_t   pay_cap = 0;
     uint8_t  hdr[16];
+    bool     had_connected = false;
 
     while (SDL_AtomicGet(a->running) != 0) {
         char title_msg[160];
@@ -1379,13 +1432,17 @@ static int SDLCALL video_thread_fn(void* varg) {
             continue;
         }
 
+        if (had_connected && a->store) {
+            SDL_AtomicAdd(&a->store->video_reconnect_gen, 1);
+        }
+        had_connected = true;
         videodec_reset_session(&vs);
         snprintf(title_msg, sizeof(title_msg), "OunceDVR (%.96s:%u) - Connected", a->host, a->port);
         snprintf(status_msg, sizeof(status_msg), "Connected to %.96s:%u — waiting for video...", a->host, a->port);
         framestore_set_status(a->store, CONN_CONNECTED, false, title_msg, status_msg);
 
         while (SDL_AtomicGet(a->running) != 0) {
-            if (!recv_exact(fd, hdr, 16, a->running, TCP_IDLE_TIMEOUT_MS)) break;
+            if (!recv_exact(fd, hdr, 16, a->running, TCP_IDLE_TIMEOUT_MS, NULL, 0)) break;
             uint32_t magic = rd_u32le(hdr + 0);
             uint16_t codec = rd_u16le(hdr + 4);
             uint16_t flags = rd_u16le(hdr + 6);
@@ -1404,13 +1461,16 @@ static int SDLCALL video_thread_fn(void* varg) {
                 payload = np;
                 pay_cap = plen;
             }
-            if (!recv_exact(fd, payload, plen, a->running, TCP_IDLE_TIMEOUT_MS)) break;
+            if (!recv_exact(fd, payload, plen, a->running, TCP_IDLE_TIMEOUT_MS, NULL, 0)) break;
             memset(payload + plen, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
             if (!videodec_process_packet(&vs, codec, flags, w, h, payload, plen)) break;
         }
 
         CLOSE_SOCK(fd);
+        if (a->store) {
+            SDL_AtomicAdd(&a->store->video_reconnect_gen, 1);
+        }
         interruptible_sleep(a->running, 500);
     }
 
@@ -1435,6 +1495,8 @@ typedef struct {
     bool                  audio_active;
     bool                  device_gone;
     bool                  timeout_disconnect;
+    int                   ctrl_res_retries;
+    int                   ctrl_br_retries;
     CtrlState*            ctrl;
     SDL_atomic_t*         running;
 } UsbReader;
@@ -1569,6 +1631,11 @@ static bool usb_send_ctrl_pkt(libusb_device_handle* dev, uint32_t magic, uint32_
     pkt[7] = (uint8_t)((arg >> 24) & 0xFFu);
     int xfer = 0;
     int rc = libusb_bulk_transfer(dev, S2_USB_EP_OUT, pkt, (int)sizeof(pkt), &xfer, timeout_ms);
+    if (rc == LIBUSB_ERROR_PIPE) {
+        (void)libusb_clear_halt(dev, S2_USB_EP_OUT);
+        xfer = 0;
+        rc = libusb_bulk_transfer(dev, S2_USB_EP_OUT, pkt, (int)sizeof(pkt), &xfer, timeout_ms);
+    }
     if (rc != 0 || xfer != (int)sizeof(pkt)) {
         if (rc == LIBUSB_ERROR_NO_DEVICE && device_gone) {
             *device_gone = true;
@@ -1589,11 +1656,39 @@ static bool usb_flush_pending_ctrl(UsbReader* r) {
     if (r->ctrl->has_res) { do_res = true; want_720 = r->ctrl->want_720p; r->ctrl->has_res = false; }
     if (r->ctrl->has_br)  { do_br  = true; want_br  = r->ctrl->want_br_mbps; r->ctrl->has_br = false; }
     SDL_UnlockMutex(r->ctrl->mtx);
-    if (do_res && !usb_send_ctrl_pkt(r->dev, S2_USB_CMD_RES, want_720 ? 720u : 1080u, 1000u, &r->device_gone)) {
-        if (r->device_gone) return false;
+    if (do_res) {
+        if (usb_send_ctrl_pkt(r->dev, S2_USB_CMD_RES, want_720 ? 720u : 1080u, 1000u, &r->device_gone)) {
+            r->ctrl_res_retries = 0;
+        } else {
+            if (r->device_gone) return false;
+            if (++r->ctrl_res_retries <= 3) {
+                SDL_LockMutex(r->ctrl->mtx);
+                if (!r->ctrl->has_res) {
+                    r->ctrl->want_720p = want_720;
+                    r->ctrl->has_res   = true;
+                }
+                SDL_UnlockMutex(r->ctrl->mtx);
+            } else {
+                r->ctrl_res_retries = 0;
+            }
+        }
     }
-    if (do_br && !usb_send_ctrl_pkt(r->dev, S2_USB_CMD_BRAT, (uint32_t)want_br, 1000u, &r->device_gone)) {
-        if (r->device_gone) return false;
+    if (do_br) {
+        if (usb_send_ctrl_pkt(r->dev, S2_USB_CMD_BRAT, (uint32_t)want_br, 1000u, &r->device_gone)) {
+            r->ctrl_br_retries = 0;
+        } else {
+            if (r->device_gone) return false;
+            if (++r->ctrl_br_retries <= 3) {
+                SDL_LockMutex(r->ctrl->mtx);
+                if (!r->ctrl->has_br) {
+                    r->ctrl->want_br_mbps = want_br;
+                    r->ctrl->has_br       = true;
+                }
+                SDL_UnlockMutex(r->ctrl->mtx);
+            } else {
+                r->ctrl_br_retries = 0;
+            }
+        }
     }
     return true;
 }
@@ -1777,6 +1872,7 @@ static int SDLCALL usb_thread_fn(void* varg) {
         }
 
         (void)libusb_clear_halt(dev, S2_USB_EP_IN);
+        (void)libusb_clear_halt(dev, S2_USB_EP_OUT);
         uint32_t flags = (a->audio && a->audio->dev != 0) ? 3u : 1u;
         if (!usb_send_ctrl_pkt(dev, S2_USB_CMD_START, flags, 1500u, NULL)) {
             framestore_set_status(a->store, CONN_ERROR, true,
@@ -2183,6 +2279,21 @@ static void config_load(AppConfig* cfg) {
 #endif
 }
 
+#ifdef _WIN32
+static wchar_t* win_utf8_to_wide(const char* s) {
+    if (!s) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t* w = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, wlen) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+#endif
+
 static void config_save(const AppConfig* cfg) {
     char path[640];
     if (!config_build_path(path, sizeof(path), true)) return;
@@ -2216,16 +2327,37 @@ static void config_save(const AppConfig* cfg) {
                      cfg->volume_pct,
                      cfg->fullscreen ? 1 : 0,
                      hud_s);
-    bool wrote_ok = (n > 0) && (SDL_RWwrite(rw, out, 1u, (size_t)n) == (size_t)n);
+    bool wrote_ok = (n > 0) && (n < (int)sizeof(out)) &&
+                    (SDL_RWwrite(rw, out, 1u, (size_t)n) == (size_t)n);
     SDL_RWclose(rw);
     if (!wrote_ok) {
+#ifdef _WIN32
+        wchar_t* wtmp = win_utf8_to_wide(tmp_path);
+        if (wtmp) {
+            (void)DeleteFileW(wtmp);
+            free(wtmp);
+        }
+#else
         (void)remove(tmp_path);
+#endif
         return;
     }
 #ifdef _WIN32
-    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        (void)remove(path);
-        (void)rename(tmp_path, path);
+    {
+        wchar_t* wtmp = win_utf8_to_wide(tmp_path);
+        wchar_t* wdst = win_utf8_to_wide(path);
+        if (wtmp && wdst) {
+            if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                (void)DeleteFileW(wdst);
+                if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    (void)DeleteFileW(wtmp);
+                }
+            }
+        } else if (wtmp) {
+            (void)DeleteFileW(wtmp);
+        }
+        free(wtmp);
+        free(wdst);
     }
 #else
     if (rename(tmp_path, path) != 0) {
@@ -2282,6 +2414,8 @@ typedef struct {
     uint64_t     pending_br_set_tick;
     int          pending_home_720p;   /* -1 = none, 0 = 1080p pending, 1 = 720p pending */
     uint64_t     pending_home_set_tick;
+    int          pending_usb_enabled; /* -1 = none, 0 = OFF pending, 1 = ON pending */
+    uint64_t     pending_usb_set_tick;
     int          last_synced_sw_mbps;
     int          last_synced_home_720p;
     int          last_synced_usb;    /* last usb_enabled value reported by Switch (-1 = unknown) */
@@ -2783,6 +2917,7 @@ typedef struct {
     bool do_set_volume;
     int  new_volume_pct;
     bool save_volume;
+    bool do_redraw;
 } UiActions;
 
 static void gui_volume_slider(SDL_Renderer* ren, GuiState* g, SDL_Rect hit_r,
@@ -3121,12 +3256,19 @@ static void gui_render_streaming_overlay(SDL_Renderer* ren, GuiState* g, const A
         int bw = (pw - 12) / 2;
         SDL_Rect r_back = { px, by, bw, 32 };
         SDL_Rect r_set  = { px + bw + 12, by, pw - bw - 12, 32 };
+        int dr_w = (g->win_w - 16 < 344) ? (g->win_w - 16) : 344;
+        int dr_x = g->win_w - dr_w;
+        int saved_clip_y = g->input_clip_min_y;
+        if (g->drawer_open && g->mouse_x >= dr_x) {
+            g->input_clip_min_y = g->win_h + 1;
+        }
         if (gui_button(ren, g, r_back, "Back to Menu", BTN_DEFAULT, true, 1.0f)) {
             act->do_disconnect = true;
         }
         if (gui_button(ren, g, r_set, g->drawer_open ? "Close Settings" : "Settings (Tab)", BTN_ACTIVE, true, 1.0f)) {
             act->do_toggle_drawer = true;
         }
+        g->input_clip_min_y = saved_clip_y;
     } else if (tel->conn_state == CONN_ERROR && tel->status_msg[0] != '\0' && !g->drawer_open) {
         /* Compact error banner while last frame remains visible */
         int bw = 540;
@@ -3397,7 +3539,10 @@ static void gui_render_streaming_overlay(SDL_Renderer* ren, GuiState* g, const A
         int content_h = (y + g->drawer_scroll) - y_start + 12;
         int view_h    = (g->win_h > y_start) ? (g->win_h - y_start) : 1;
         g->drawer_max_scroll = (content_h > view_h) ? (content_h - view_h) : 0;
-        if (g->drawer_scroll > g->drawer_max_scroll) g->drawer_scroll = g->drawer_max_scroll;
+        if (g->drawer_scroll > g->drawer_max_scroll) {
+            g->drawer_scroll = g->drawer_max_scroll;
+            act->do_redraw   = true;
+        }
 
         /* Subtle vertical scrollbar thumb when drawer overflows window height */
         if (g->drawer_max_scroll > 0 && view_h > 24) {
@@ -3613,6 +3758,7 @@ int main(int argc, char** argv) {
     gui.draft_usb_mode     = cfg.usb_mode;
     gui.bitrate_mbps       = cfg.bitrate_mbps;
     gui.pending_home_720p  = -1;
+    gui.pending_usb_enabled = -1;
     gui.last_synced_sw_mbps = 0;
     gui.last_synced_home_720p = -1;
     gui.last_synced_usb       = -1;
@@ -3709,6 +3855,10 @@ int main(int argc, char** argv) {
                 if (ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
                     ev.window.event == SDL_WINDOWEVENT_RESIZED ||
                     ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                    if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                        bool win_fs = (SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0u;
+                        cfg.fullscreen = win_fs;
+                    }
                     need_redraw = true;
                 } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                     gui.mouse_down = false;
@@ -3803,6 +3953,10 @@ int main(int argc, char** argv) {
                     } else if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && (mod & KMOD_ALT)) {
                         act.do_toggle_fullscreen = true;
                     } else if (no_mod && k == SDLK_ESCAPE) {
+                        bool win_fs = (SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0u;
+                        if (win_fs != cfg.fullscreen) {
+                            cfg.fullscreen = win_fs;
+                        }
                         if (gui.drawer_open) {
                             act.do_toggle_drawer = true;
                             need_redraw = true;
@@ -3892,8 +4046,9 @@ int main(int argc, char** argv) {
         /* Keep pending ACK timers anchored until actually connected (never expire during USB replug / Wi-Fi handshake) */
         if (gui.mode == UI_MODE_STREAMING && tel.conn_state != CONN_CONNECTED) {
             uint64_t hold_tick = SDL_GetPerformanceCounter();
-            if (gui.pending_br_mbps > 0)    gui.pending_br_set_tick   = hold_tick;
-            if (gui.pending_home_720p >= 0) gui.pending_home_set_tick = hold_tick;
+            if (gui.pending_br_mbps > 0)      gui.pending_br_set_tick   = hold_tick;
+            if (gui.pending_home_720p >= 0)   gui.pending_home_set_tick = hold_tick;
+            if (gui.pending_usb_enabled >= 0) gui.pending_usb_set_tick  = hold_tick;
         }
         /* Sync live Switch-reported bitrate into UI with 2.5 s pending-change grace window */
         if (gui.mode == UI_MODE_STREAMING &&
@@ -3954,12 +4109,28 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        /* Sync live Switch USB-C enabled setting (bit 7 of flags) into UI */
-        if (gui.mode == UI_MODE_STREAMING &&
-            tel.switch_usb_enabled >= 0 && tel.switch_usb_enabled != gui.last_synced_usb) {
-            gui.last_synced_usb    = tel.switch_usb_enabled;
-            gui.switch_usb_enabled = tel.switch_usb_enabled;
-            need_redraw            = true;
+        /* Sync live Switch USB-C enabled setting (bit 7 of flags) with 2.5 s pending-change grace window */
+        if (gui.mode == UI_MODE_STREAMING && tel.switch_usb_enabled >= 0) {
+            bool accept_sw_usb = true;
+            if (gui.pending_usb_enabled >= 0) {
+                double pending_age = (double)(SDL_GetPerformanceCounter() - gui.pending_usb_set_tick) / perf_freq;
+                if (tel.switch_usb_enabled == gui.pending_usb_enabled) {
+                    gui.pending_usb_enabled  = -1;
+                    gui.pending_usb_set_tick = 0;
+                    gui.last_synced_usb      = tel.switch_usb_enabled;
+                } else if (pending_age < 2.5) {
+                    accept_sw_usb = false;
+                } else {
+                    gui.pending_usb_enabled  = -1;
+                    gui.pending_usb_set_tick = 0;
+                    gui.last_synced_usb      = -1;
+                }
+            }
+            if (accept_sw_usb && tel.switch_usb_enabled != gui.last_synced_usb) {
+                gui.last_synced_usb    = tel.switch_usb_enabled;
+                gui.switch_usb_enabled = tel.switch_usb_enabled;
+                need_redraw            = true;
+            }
         }
 
         /* Update window title */
@@ -4030,13 +4201,17 @@ int main(int argc, char** argv) {
                                                  sess.usb_mode, sess.host, sess.port, br_idx, &act);
                 }
 
+                bool post_render_redraw = false;
                 if (gui.mouse_clicked && !gui.clicked_textbox && gui.ip_box.focused) {
                     textbox_focus(&gui.ip_box, false, NULL);
+                    post_render_redraw = true;
                 }
 
                 SDL_RenderPresent(ren);
+                need_redraw = post_render_redraw || act.do_redraw;
+            } else {
+                need_redraw = false;
             }
-            need_redraw = false;
         }
 
         /* Apply UI / Hotkey Actions cleanly */
@@ -4085,7 +4260,8 @@ int main(int argc, char** argv) {
             config_dirty = true;
         }
         if (act.do_toggle_fullscreen) {
-            cfg.fullscreen = !cfg.fullscreen;
+            bool win_fs = (SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0u;
+            cfg.fullscreen = !win_fs;
             SDL_SetWindowFullscreen(win, cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
             config_dirty = true;
             need_redraw  = true;
@@ -4143,7 +4319,9 @@ int main(int argc, char** argv) {
         if (act.do_set_switch_usb && sess.active && !sess.usb_mode) {
             int want_v = act.new_switch_usb ? 1 : 0;
             if (want_v != gui.switch_usb_enabled) {
-                gui.switch_usb_enabled = want_v;
+                gui.switch_usb_enabled   = want_v;
+                gui.pending_usb_enabled  = want_v;
+                gui.pending_usb_set_tick = SDL_GetPerformanceCounter();
                 ctrl_queue_usb_enabled(&sess.ctrl, act.new_switch_usb);
                 need_redraw = true;
             }
@@ -4170,6 +4348,8 @@ int main(int argc, char** argv) {
             gui.pending_br_set_tick   = 0;
             gui.pending_home_720p     = -1;
             gui.pending_home_set_tick = 0;
+            gui.pending_usb_enabled   = -1;
+            gui.pending_usb_set_tick  = 0;
             gui.last_synced_sw_mbps   = 0;
             gui.last_synced_home_720p = -1;
             gui.last_synced_usb       = -1;
@@ -4214,6 +4394,8 @@ int main(int argc, char** argv) {
                 gui.pending_br_set_tick   = push_br ? SDL_GetPerformanceCounter() : 0;
                 gui.pending_home_720p     = push_res ? (cfg.home_720p ? 1 : 0) : -1;
                 gui.pending_home_set_tick = push_res ? SDL_GetPerformanceCounter() : 0;
+                gui.pending_usb_enabled   = -1;
+                gui.pending_usb_set_tick  = 0;
                 gui.last_synced_sw_mbps   = 0;
                 gui.last_synced_home_720p = -1;
                 gui.last_synced_usb       = -1;

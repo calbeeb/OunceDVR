@@ -62,6 +62,7 @@ enum StreamExit {
     StreamExit_CleanDisconnect = 1,
     StreamExit_ResMismatch     = 2,
     StreamExit_Suspended       = 3,
+    StreamExit_FastRetry       = 4,
 };
 
 static constexpr u32    ResultEncBusy   = 0x001CEE6Fu; /* gsv_s1 Submit: no free input buffer yet */
@@ -184,15 +185,31 @@ struct RelayStreamCtx {
     u16  height;
     u64  last_active_tick;
     u64  suspend_gap_ticks;
+    u32  last_relay_rc;
     bool suspended;
+    bool silent_drain;
 };
 
 static bool onH264Packet(const void* data, size_t size, uint64_t flags, void* user) {
     RelayStreamCtx* sc = static_cast<RelayStreamCtx*>(user);
     if (!sc || !data || size == 0 || size > MaxRelayPktSize) return false;
+
+    /* Verified via 0081:0xbf080: flags at tls8+28 have bit2=IDR(4), bit3=EOS(8), bit4=CSD(0x10) */
+    bool is_idr = (flags & (1ULL << 2)) != 0;
+    bool is_csd = (flags & (1ULL << 4)) != 0;
+
+    if (sc->silent_drain) {
+        /* Silently discard stale pre-HOME frames from 0081 (keep CSD cache fresh; ZERO SUBMIT_H264 calls!) */
+        if (is_csd && size <= sizeof(s_CsdBuf)) {
+            std::memcpy(s_CsdBuf, data, size);
+            s_CsdLen = size;
+        }
+        return true;
+    }
+
     if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) return false;
 
-    /* Guard against stale frames drained after HOME suspend / X->Close unfreeze (>= 750 ms gap) */
+    /* Guard against stale frames drained after HOME suspend / X->Close unfreeze (>= 500 ms gap) */
     u64 now_tick = mkwGetTick();
     if (sc->suspend_gap_ticks != 0ULL &&
         (now_tick < sc->last_active_tick || (now_tick - sc->last_active_tick) >= sc->suspend_gap_ticks)) {
@@ -200,17 +217,13 @@ static bool onH264Packet(const void* data, size_t size, uint64_t flags, void* us
         return false;
     }
 
-    /* Verified via 0081:0xbf080: flags at tls8+28 have bit2=IDR(4), bit3=EOS(8), bit4=CSD(0x10) */
-    bool is_idr = (flags & (1ULL << 2)) != 0;
-    bool is_csd = (flags & (1ULL << 4)) != 0;
-
-    bool ok = false;
+    u32 rrc = 0u;
     if (is_csd) {
         if (size <= sizeof(s_CsdBuf)) {
             std::memcpy(s_CsdBuf, data, size);
             s_CsdLen = size;
         }
-        ok = (s2RelaySubmitH264(2u, sc->width, sc->height, data, size) == 0u);
+        rrc = s2RelaySubmitH264(2u, sc->width, sc->height, data, size);
     } else {
         /* Prepend cached SPS/PPS (CSD) into the 4 KiB headroom right before s_OutStage + CsdHeadroom */
         u8* out_base = s_OutStage + CsdHeadroom;
@@ -218,17 +231,97 @@ static bool onH264Packet(const void* data, size_t size, uint64_t flags, void* us
             (s_CsdLen + size) <= MaxRelayPktSize) {
             u8* merged = out_base - s_CsdLen;
             std::memcpy(merged, s_CsdBuf, s_CsdLen);
-            ok = (s2RelaySubmitH264(3u /* IDR|CSD */, sc->width, sc->height,
-                                    merged, s_CsdLen + size) == 0u);
+            rrc = s2RelaySubmitH264(3u /* IDR|CSD */, sc->width, sc->height,
+                                    merged, s_CsdLen + size);
         } else {
             u16 pkt_flags = is_idr ? 1u : 0u;
-            ok = (s2RelaySubmitH264(pkt_flags, sc->width, sc->height, data, size) == 0u);
+            rrc = s2RelaySubmitH264(pkt_flags, sc->width, sc->height, data, size);
         }
     }
-    if (ok) {
+    if (rrc == 0u) {
+        sc->last_relay_rc = 0u;
         sc->last_active_tick = mkwGetTick();
+        return true;
     }
-    return ok;
+    sc->last_relay_rc = rrc;
+    return false;
+}
+
+/* In-Place Suspend Recovery: silently discard stale pre-HOME 0081 outputs, wait 160 ms checking
+ * s_Exiting + focus (0 packets & 0 WAIT_SLOT calls -> 0 Kirby close flash), re-drain residual
+ * pre-HOME packets, sync viewer/config, then force IDR via 0x7f so warm NVENC + TMEM resume
+ * immediately without ~1s teardown/re-init churn! */
+static bool recoverFromSuspendInPlace(RelayStreamCtx& sc, u32& active_bitrate, u32& cur_enc_bitrate,
+                                      bool& bitrate_scaled_high_fps, u64& last_measured_fps,
+                                      u32& last_seq, u32& fps_win_frames, u64& fps_win_start_tick,
+                                      bool& out_fast_retry) {
+    out_fast_retry   = false;
+    sc.suspended     = false;
+    sc.last_relay_rc = 0u;
+    s_Enc.pkt_error  = false;
+
+    /* (a) Silently drain & discard all stale pre-HOME packets from 0081 (ZERO SUBMIT_H264 calls) */
+    sc.silent_drain = true;
+    for (int pass = 0; pass < 2 && !s_Enc.pkt_error; pass++) {
+        mkwH264DrainOnly(&s_Enc);
+    }
+    sc.silent_drain = false;
+    if (s_Enc.pkt_error) {
+        out_fast_retry = true;
+        return false;
+    }
+
+    /* (b) Sleep 160 ms in 10 ms slices checking s_Exiting + isAppInFocus() */
+    for (int i = 0; i < 16; i++) {
+        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+            return false;
+        }
+        mkwSleepMs(10u);
+    }
+    if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+        return false;
+    }
+
+    /* (c) Silently discard any residual pre-HOME packet completed during wake */
+    sc.silent_drain = true;
+    mkwH264DrainOnly(&s_Enc);
+    sc.silent_drain = false;
+    if (s_Enc.pkt_error) {
+        out_fast_retry = true;
+        return false;
+    }
+
+    /* (d) Confirm viewer is still connected (if disconnected while suspended, tear down & release TMEM) */
+    u32 viewer_active = 0u;
+    if (s2RelayPollViewer(&viewer_active) != 0u || viewer_active == 0u) {
+        return false;
+    }
+
+    /* (e) Sync any bitrate change made while suspended (user or Wi-Fi auto-stepdown) */
+    {
+        S2RelayConfigOut cfg = {};
+        if (R_SUCCEEDED(s2RelayGetConfig(&cfg)) &&
+            cfg.bitrate_bps >= 2000000u && cfg.bitrate_bps <= 100000000u) {
+            active_bitrate = cfg.bitrate_bps;
+        }
+    }
+    u32 desired_bitrate = active_bitrate;
+    bitrate_scaled_high_fps = false;
+    last_measured_fps = 60ULL;
+
+    /* (f) Force immediate clean IDR via 0081 TIPC 0x7f (keeps NVENC + TMEM warm; CSD prepended on IDR) */
+    if (encSetDynamicBitrate7f(s_Enc.enc_svc_handle, desired_bitrate, true) != 0u) {
+        out_fast_retry = true;
+        return false;
+    }
+    cur_enc_bitrate = desired_bitrate;
+
+    /* (g) Reset last_seq = 0 so next WAIT_SLOT(0) skips stale g_nv12_seq, bypasses stale_wake, and refreshes lease */
+    last_seq            = 0u;
+    sc.last_active_tick = mkwGetTick();
+    fps_win_frames      = 0u;
+    fps_win_start_tick  = sc.last_active_tick;
+    return true;
 }
 
 /* Returns StreamExit_CleanDisconnect on viewer disconnect, StreamExit_ResMismatch on 720p fallback, else StreamExit_Error. */
@@ -252,10 +345,17 @@ static StreamExit streamToRelay(u32 gsv) {
     u32 tmem_pool = INVALID_HANDLE;
     u32 arc = s2RelayAcquireTmem(&tmem_info, &tmem_work, &tmem_pool);
     if (R_FAILED(arc)) {
-        bool clean = (arc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized));
-        if (!clean) logStatus("ACQ_TMEM_FAILED");
+        if (arc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized)) {
+            s_EncRunning.store(0u, std::memory_order_seq_cst);
+            return StreamExit_CleanDisconnect;
+        }
+        if (arc == MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized)) {
+            s_EncRunning.store(0u, std::memory_order_seq_cst);
+            return StreamExit_FastRetry;
+        }
+        logStatus("ACQ_TMEM_FAILED");
         s_EncRunning.store(0u, std::memory_order_seq_cst);
-        return clean ? StreamExit_CleanDisconnect : StreamExit_Error;
+        return StreamExit_Error;
     }
 
     if (tmem_work == INVALID_HANDLE || tmem_pool == INVALID_HANDLE ||
@@ -282,8 +382,8 @@ static StreamExit streamToRelay(u32 gsv) {
     }
 
     const u64 tick_freq          = getTickFreqHz();
-    const u64 suspend_gap_ticks  = (tick_freq * 3ULL) / 4ULL; /* 750 ms (HOME/X->Close suspend guard) */
-    RelayStreamCtx sc = { CapWidth, CapHeight, mkwGetTick(), suspend_gap_ticks, false };
+    const u64 suspend_gap_ticks  = tick_freq / 2ULL; /* 500 ms (HOME/X->Close in-place suspend guard) */
+    RelayStreamCtx sc = { CapWidth, CapHeight, mkwGetTick(), suspend_gap_ticks, 0u, false, false };
     if (!mkwH264StartTmem(&s_Enc, gsv, tmem_work, tmem_info.work_size,
                           s_OutStage + CsdHeadroom, OutStageCap,
                           CapWidth, CapHeight, 60u, active_bitrate, logStatus)) {
@@ -329,6 +429,7 @@ static StreamExit streamToRelay(u32 gsv) {
     u32  busy_streak             = 0u;
     bool clean_disconnect        = false;
     bool res_mismatch            = false;
+    bool fast_retry              = false;
     bool use_live_cfg            = true;
     u32  cur_enc_bitrate         = active_bitrate;
     bool bitrate_scaled_high_fps = false;
@@ -336,13 +437,27 @@ static StreamExit streamToRelay(u32 gsv) {
     u32  fps_win_frames          = 0u;
     u64  fps_win_start_tick      = session_start_tick;
 
+    auto isTransientRelayRc = [](u32 rrc) -> bool {
+        return rrc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized) ||
+               rrc == MAKERESULT(Module_Libnx, LibnxError_IoError) ||
+               rrc == MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen + 1); /* LibnxError_Timeout (49) */
+    };
+
     while (!s_Enc.pkt_error &&
            s_Exiting.load(std::memory_order_acquire) == 0u) {
-        if (!isAppInFocus()) break;
+        if (!isAppInFocus()) {
+            clean_disconnect = true;
+            break;
+        }
         {
             u64 now_tick = mkwGetTick();
             if (now_tick < sc.last_active_tick || (now_tick - sc.last_active_tick) >= suspend_gap_ticks) {
-                sc.suspended = true;
+                if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                              bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                              fps_win_frames, fps_win_start_tick, fast_retry)) {
+                    continue;
+                }
+                if (!fast_retry) clean_disconnect = true;
                 break;
             }
             sc.last_active_tick = now_tick;
@@ -354,12 +469,31 @@ static StreamExit streamToRelay(u32 gsv) {
          * exposes no direct counter-read command on gsv1_user or enc_svc. Because we borrow the
          * game's nn::gsv::GetUserSession(), we must NEVER call 0xda on it; pre-drain + slot_idx++
          * across the 3-slot NV12 ring protects in-flight input slots cleanly. */
+        if (!isAppInFocus()) { clean_disconnect = true; break; }
         mkwH264DrainOnly(&s_Enc);
-        if (s_Enc.pkt_error || sc.suspended) break;
+        if (sc.suspended) {
+            if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                          bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                          fps_win_frames, fps_win_start_tick, fast_retry)) {
+                continue;
+            }
+            if (!fast_retry) clean_disconnect = true;
+            break;
+        }
+        if (s_Enc.pkt_error) {
+            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            break;
+        }
+        if (!isAppInFocus()) { clean_disconnect = true; break; }
         {
             u64 now_tick = mkwGetTick();
             if (now_tick < sc.last_active_tick || (now_tick - sc.last_active_tick) >= suspend_gap_ticks) {
-                sc.suspended = true;
+                if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                              bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                              fps_win_frames, fps_win_start_tick, fast_retry)) {
+                    continue;
+                }
+                if (!fast_retry) clean_disconnect = true;
                 break;
             }
             sc.last_active_tick = now_tick;
@@ -376,17 +510,32 @@ static StreamExit streamToRelay(u32 gsv) {
         if (R_FAILED(prc)) {
             u64 fail_tick = mkwGetTick();
             if (fail_tick < sc.last_active_tick || (fail_tick - sc.last_active_tick) >= suspend_gap_ticks) {
-                sc.suspended = true;
+                if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                              bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                              fps_win_frames, fps_win_start_tick, fast_retry)) {
+                    continue;
+                }
+                if (!fast_retry) clean_disconnect = true;
             } else if (prc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized)) {
                 clean_disconnect = true;
+            } else if (isTransientRelayRc(prc)) {
+                fast_retry = true;
             }
             break;
         }
-        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) break;
+        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+            clean_disconnect = true;
+            break;
+        }
         {
             u64 now_tick = mkwGetTick();
             if (now_tick < sc.last_active_tick || (now_tick - sc.last_active_tick) >= suspend_gap_ticks) {
-                sc.suspended = true;
+                if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                              bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                              fps_win_frames, fps_win_start_tick, fast_retry)) {
+                    continue;
+                }
+                if (!fast_retry) clean_disconnect = true;
                 break;
             }
             sc.last_active_tick = now_tick;
@@ -420,8 +569,22 @@ static StreamExit streamToRelay(u32 gsv) {
             break;
         }
         if (reply.bytes == 0u) {
+            if (!isAppInFocus()) { clean_disconnect = true; break; }
             mkwH264DrainOnly(&s_Enc);
-            if (s_Enc.pkt_error || sc.suspended) break;
+            if (sc.suspended) {
+                if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                              bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                              fps_win_frames, fps_win_start_tick, fast_retry)) {
+                    continue;
+                }
+                if (!fast_retry) clean_disconnect = true;
+                break;
+            }
+            if (s_Enc.pkt_error) {
+                if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+                break;
+            }
+            if (!isAppInFocus()) { clean_disconnect = true; break; }
             mkwSleepMs(5u);
             continue;
         }
@@ -429,8 +592,22 @@ static StreamExit streamToRelay(u32 gsv) {
         last_seq = reply.seq;
 
         /* Pre-submit drain to keep NVENC's uselowbuffer input queue free */
+        if (!isAppInFocus()) { clean_disconnect = true; break; }
         mkwH264DrainOnly(&s_Enc);
-        if (s_Enc.pkt_error || sc.suspended) break;
+        if (sc.suspended) {
+            if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                          bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                          fps_win_frames, fps_win_start_tick, fast_retry)) {
+                continue;
+            }
+            if (!fast_retry) clean_disconnect = true;
+            break;
+        }
+        if (s_Enc.pkt_error) {
+            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            break;
+        }
+        if (!isAppInFocus()) { clean_disconnect = true; break; }
 
         u64 pts_ns = ticksToNs(mkwGetTick() - session_start_tick, tick_freq);
 
@@ -441,17 +618,39 @@ static StreamExit streamToRelay(u32 gsv) {
                 if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) break;
                 mkwH264DrainOnly(&s_Enc);
                 if (s_Enc.pkt_error || sc.suspended) break;
+                if (!isAppInFocus()) break;
                 mkwSleepMs(2u);
                 if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) break;
                 sub_rc = mkwH264Submit(&s_Enc, s_PoolImgId, enc_slot, nullptr, pts_ns, false,
                                        0, 0, 0, 0, nullptr);
             }
         }
-        if (s_Enc.pkt_error || sc.suspended || s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) break;
+        if (sc.suspended) {
+            if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                          bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                          fps_win_frames, fps_win_start_tick, fast_retry)) {
+                continue;
+            }
+            if (!fast_retry) clean_disconnect = true;
+            break;
+        }
+        if (s_Enc.pkt_error) {
+            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            break;
+        }
+        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+            clean_disconnect = true;
+            break;
+        }
         {
             u64 now_tick = mkwGetTick();
             if (now_tick < sc.last_active_tick || (now_tick - sc.last_active_tick) >= suspend_gap_ticks) {
-                sc.suspended = true;
+                if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                              bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                              fps_win_frames, fps_win_start_tick, fast_retry)) {
+                    continue;
+                }
+                if (!fast_retry) clean_disconnect = true;
                 break;
             }
             sc.last_active_tick = now_tick;
@@ -500,8 +699,22 @@ static StreamExit streamToRelay(u32 gsv) {
             fps_win_start_tick = win_end_tick;
         }
 
+        if (!isAppInFocus()) { clean_disconnect = true; break; }
         mkwH264DrainOnly(&s_Enc);
-        if (s_Enc.pkt_error || sc.suspended) break;
+        if (sc.suspended) {
+            if (recoverFromSuspendInPlace(sc, active_bitrate, cur_enc_bitrate,
+                                          bitrate_scaled_high_fps, last_measured_fps, last_seq,
+                                          fps_win_frames, fps_win_start_tick, fast_retry)) {
+                continue;
+            }
+            if (!fast_retry) clean_disconnect = true;
+            break;
+        }
+        if (s_Enc.pkt_error) {
+            if (isTransientRelayRc(sc.last_relay_rc)) fast_retry = true;
+            break;
+        }
+        if (!isAppInFocus()) { clean_disconnect = true; break; }
         sc.last_active_tick = mkwGetTick();
     }
 
@@ -510,8 +723,9 @@ static StreamExit streamToRelay(u32 gsv) {
     if (tmem_work != INVALID_HANDLE) svcCloseHandle(tmem_work);
     if (tmem_pool != INVALID_HANDLE) svcCloseHandle(tmem_pool);
     s2RelayReleaseTmem();
-    logStatus(sc.suspended ? "SUSPENDED" : (res_mismatch ? "RES_MISMATCH" : "STREAM_STOPPING"));
+    logStatus(fast_retry ? "FAST_RETRY" : (sc.suspended ? "SUSPENDED" : (res_mismatch ? "RES_MISMATCH" : "STREAM_STOPPING")));
     s_EncRunning.store(0u, std::memory_order_seq_cst);
+    if (fast_retry) return StreamExit_FastRetry;
     if (sc.suspended) return StreamExit_Suspended;
     if (res_mismatch) return StreamExit_ResMismatch;
     return clean_disconnect ? StreamExit_CleanDisconnect : StreamExit_Error;
@@ -573,10 +787,14 @@ static void bgRelayStreamThread(void* arg) {
         StreamExit exit_kind = streamToRelay(gsv);
         if (s_Exiting.load(std::memory_order_acquire) != 0u) break;
 
-        /* Suspended (HOME / X->Close unfreeze): settle 200 ms checking s_Exiting + focus every 10 ms so closing games
-         * never re-acquire TMEM or flash a stale frame. Resolution mismatch: 1 s backoff. Error (0 frames): 3 s. */
-        if (exit_kind == StreamExit_Suspended) {
-            for (int i = 0; i < 20 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
+        /* FastRetry (transient relay error / TMEM unmap contention / 0x7f fallback): 150 ms.
+         * Suspended: 160 ms settle. Resolution mismatch: 1 s. Repeated 0-frame 0081 init failure: 3 s. */
+        if (exit_kind == StreamExit_FastRetry) {
+            for (int i = 0; i < 15 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
+                mkwSleepMs(10u);
+            }
+        } else if (exit_kind == StreamExit_Suspended) {
+            for (int i = 0; i < 16 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
                 mkwSleepMs(10u);
             }
         } else if (exit_kind == StreamExit_ResMismatch) {

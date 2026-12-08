@@ -983,6 +983,7 @@ typedef struct {
     uint16_t    last_codec;
     bool        codec_title_pending;
     bool        need_full_tile;
+    uint64_t    need_full_tile_since;
     bool        h264_open_failed;
     bool        mjpg_open_failed;
     uint32_t    frames;
@@ -1002,6 +1003,7 @@ static void videodec_reset_session(VideoDecState* vs) {
     vs->last_codec = 0;
     vs->codec_title_pending = false;
     vs->need_full_tile = true;
+    vs->need_full_tile_since = SDL_GetPerformanceCounter();
     vs->h264_open_failed = false;
     vs->last_sw_mbps = 0;
     vs->last_sw_home_720p = -1;
@@ -1082,6 +1084,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
                 vs->last_codec = CODEC_H264;
                 vs->codec_title_pending = true;
                 vs->need_full_tile = false;
+                vs->need_full_tile_since = 0;
                 vs->frames = 0;
                 vs->bytes_acc = 0;
                 vs->t0 = SDL_GetPerformanceCounter();
@@ -1132,10 +1135,16 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
     }
 
     if (codec != vs->last_codec) {
-        if (vs->last_codec == CODEC_H264) {
-            ffdec_close(&vs->h264);
+        /* Keep vs->h264.ctx warm across Tile/MJPEG packets so interleaved Tiles never force a 1-2 s IDR wait */
+        if (codec == CODEC_DELTA_TILE) {
+            if (!vs->need_full_tile) {
+                vs->need_full_tile = true;
+                vs->need_full_tile_since = SDL_GetPerformanceCounter();
+            }
+        } else {
+            vs->need_full_tile = false;
+            vs->need_full_tile_since = 0;
         }
-        vs->need_full_tile = (codec == CODEC_DELTA_TILE);
         vs->last_codec = codec;
         vs->codec_title_pending = true;
         vs->frames = 0;
@@ -1144,13 +1153,22 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
     }
 
     if (codec == CODEC_DELTA_TILE && (!vs->canvas || vs->can_w != w || vs->can_h != h)) {
-        vs->need_full_tile = true;
+        if (!vs->need_full_tile) {
+            vs->need_full_tile = true;
+            vs->need_full_tile_since = SDL_GetPerformanceCounter();
+        }
     }
     if (codec == CODEC_DELTA_TILE && vs->need_full_tile) {
-        if ((flags & 1u) == 0u) {
+        bool full_flag = (flags & 1u) != 0u;
+        bool near_full = (plen >= 8u && rd_u16le(payload) >= 44u);
+        bool timed_out = (vs->canvas && vs->can_w == w && vs->can_h == h &&
+                          vs->freq > 0.0 && vs->need_full_tile_since != 0u &&
+                          ((double)(SDL_GetPerformanceCounter() - vs->need_full_tile_since) / vs->freq) >= 0.5);
+        if (!full_flag && !near_full && !timed_out) {
             return true;
         }
         vs->need_full_tile = false;
+        vs->need_full_tile_since = 0;
     }
 
     if (!vs->mjpg.ctx && !vs->mjpg_open_failed) {
@@ -1351,7 +1369,7 @@ static int SDLCALL video_thread_fn(void* varg) {
         snprintf(status_msg, sizeof(status_msg), "Connecting to %.96s:%u over Wi-Fi...", a->host, a->port);
         framestore_set_status(a->store, CONN_CONNECTING, false, title_msg, status_msg);
 
-        sock_t fd = open_tcp_client(a->host, a->port, 1024 * 1024, a->running);
+        sock_t fd = open_tcp_client(a->host, a->port, 256 * 1024, a->running);
         if (fd == INVALID_SOCK) {
             if (SDL_AtomicGet(a->running) == 0) break;
             snprintf(status_msg, sizeof(status_msg),

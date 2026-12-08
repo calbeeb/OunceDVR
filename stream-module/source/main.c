@@ -155,6 +155,7 @@ static atomic_uint   g_usb_last_state   = 0u;
 static atomic_uint   g_h264_saved_mbps  = 14u; /* user's preferred/USB bitrate saved in INI */
 static atomic_ullong g_h264_cfg_packed  = (1ULL << 32) | 14000000ULL; /* (cfg_gen << 32) | active bitrate_bps */
 static atomic_uint   g_wifi_stall_streak = 0u;
+static atomic_uint   g_wifi_mild_streak  = 0u;
 static atomic_ullong g_wifi_stepdown_ns  = 0ULL;
 static atomic_bool   g_settings_dirty    = false;
 static atomic_ullong g_settings_dirty_ns = 0ULL;
@@ -166,6 +167,7 @@ static void s2_wake_active_sender_for_shutdown(void);
 
 static void s2_wifi_reset_stepdown(void) {
     atomic_store(&g_wifi_stall_streak, 0u);
+    atomic_store(&g_wifi_mild_streak, 0u);
     atomic_store(&g_wifi_stepdown_ns, armTicksToNs(armGetSystemTick()));
 }
 
@@ -321,10 +323,18 @@ static void s2_request_graceful_shutdown(void) {
 static atomic_uint g_viewer_active = 0;
 static atomic_ullong g_last_game_pkt_ns = 0;
 static atomic_ullong g_last_hbl_pull_tick = 0;
+static atomic_ullong g_tmem_lease_tick = 0;
 
+/* Fast Home-Tile handoff timer (80 ms): decides whether Home MJPEG stays suppressed. */
 static bool s2_is_hbl_pulling(u64 now_tick) {
     u64 last_tick = atomic_load(&g_last_hbl_pull_tick);
-    return (last_tick != 0 && now_tick >= last_tick && armTicksToNs(now_tick - last_tick) < 120000000ULL);
+    return (last_tick != 0 && now_tick >= last_tick && armTicksToNs(now_tick - last_tick) < 80000000ULL);
+}
+
+/* Kirby X->Close / HOME suspend lease guard (750 ms): decoupled from Home-Tile handoff. */
+static bool s2_is_tmem_lease_fresh(u64 now_tick) {
+    u64 last_tick = atomic_load(&g_tmem_lease_tick);
+    return (last_tick != 0 && now_tick >= last_tick && armTicksToNs(now_tick - last_tick) < 750000000ULL);
 }
 
 #define S2_VI2_SLOTS    3u
@@ -1212,14 +1222,34 @@ static void async_sender_main(void* varg) {
 }
 
 static void s2_wifi_note_wait(u64 wait_ns, u64 now_ns, bool hard_timeout) {
+    bool trigger = false;
     if (hard_timeout || wait_ns >= 150000000ULL) {
         u32 streak = hard_timeout ? 3u : (atomic_load(&g_wifi_stall_streak) + 1u);
         atomic_store(&g_wifi_stall_streak, streak);
+        u32 mild = atomic_load(&g_wifi_mild_streak) + 1u;
+        atomic_store(&g_wifi_mild_streak, mild);
+        if (streak >= 3u || mild >= 12u) {
+            trigger = true;
+        }
+    } else if (wait_ns >= 30000000ULL) {
+        atomic_store(&g_wifi_stall_streak, 0u);
+        u32 mild = atomic_load(&g_wifi_mild_streak) + 1u;
+        atomic_store(&g_wifi_mild_streak, mild);
+        if (mild >= 12u) {
+            trigger = true;
+        }
+    } else {
+        atomic_store(&g_wifi_stall_streak, 0u);
+        if (wait_ns < 20000000ULL) {
+            atomic_store(&g_wifi_mild_streak, 0u);
+        }
+    }
+    if (trigger) {
         u64 last_step = atomic_load(&g_wifi_stepdown_ns);
-        if (streak >= 3u &&
-            (last_step == 0ULL || (now_ns >= last_step && (now_ns - last_step) >= 5000000000ULL))) {
+        if (last_step == 0ULL || (now_ns >= last_step && (now_ns - last_step) >= 5000000000ULL)) {
             u32 cur_mbps = (u32)(atomic_load(&g_h264_cfg_packed) & 0xFFFFFFFFULL) / 1000000u;
-            u32 next_mbps = (cur_mbps > 14u) ? 14u :
+            u32 next_mbps = (cur_mbps > 20u) ? 20u :
+                            (cur_mbps > 14u) ? 14u :
                             (cur_mbps > 10u) ? 10u :
                             (cur_mbps > 8u)  ? 8u  :
                             (cur_mbps > 6u)  ? 6u  :
@@ -1231,9 +1261,8 @@ static void s2_wifi_note_wait(u64 wait_ns, u64 now_ns, bool hard_timeout) {
                         (unsigned long)(wait_ns / 1000000ULL), cur_mbps, next_mbps);
             }
             atomic_store(&g_wifi_stall_streak, 0u);
+            atomic_store(&g_wifi_mild_streak, 0u);
         }
-    } else if (wait_ns < 50000000ULL) {
-        atomic_store(&g_wifi_stall_streak, 0u);
     }
 }
 
@@ -1250,18 +1279,25 @@ static Result s2_relay_enqueue_h264(u16 flags, u16 w, u16 h, const void* data, s
     }
 
     mutexLock(&s->mtx);
-    // Wait up to 2s for previous H.264 packet to be dequeued; never silently overwrite an unsent H.264 NAL!
-    // Refresh g_last_hbl_pull_tick while legitimately blocked on Wi-Fi backpressure so Home MJPEG doesn't wake up.
+    // Cap Wi-Fi wait to 250 ms (keep 2 s on USB/Ethernet) so a saturated Wi-Fi socket never stalls
+    // the single-threaded relay worker or HOME focus detection. Refresh g_tmem_lease_tick throughout,
+    // and only refresh g_last_hbl_pull_tick within the first 80 ms on Wi-Fi.
+    bool is_wifi = !s->is_usb && !s->is_ethernet;
+    u64 max_wait_ns = is_wifi ? 250000000ULL : 2000000000ULL;
     u64 wait_start = armTicksToNs(armGetSystemTick());
     while (atomic_load(&g_running) && !s->stop && !s->error && s->ready_slot >= 0) {
         u64 cur_tick = armGetSystemTick();
-        atomic_store(&g_last_hbl_pull_tick, cur_tick);
-        if (armTicksToNs(cur_tick) - wait_start > 2000000000ULL) break;
+        u64 cur_ns   = armTicksToNs(cur_tick);
+        u64 waited   = (cur_ns >= wait_start) ? (cur_ns - wait_start) : 0ULL;
+        atomic_store(&g_tmem_lease_tick, cur_tick);
+        if (!is_wifi || waited < 80000000ULL) {
+            atomic_store(&g_last_hbl_pull_tick, cur_tick);
+        }
+        if (waited >= max_wait_ns) break;
         condvarWaitTimeout(&s->cv_space, &s->mtx, 20000000ULL);
     }
     u64 wait_end = armTicksToNs(armGetSystemTick());
     u64 wait_ns  = (wait_end >= wait_start) ? (wait_end - wait_start) : 0ULL;
-    bool is_wifi = !s->is_usb && !s->is_ethernet;
     if (!atomic_load(&g_running) || s->stop || s->error) {
         mutexUnlock(&s->mtx);
         mutexUnlock(&g_active_sender_mtx);
@@ -1449,6 +1485,10 @@ static void s2_release_tmem_lease(void) {
     close_raw_handle(&g_tmem_work_h, "relay_tmem_work");
     close_raw_handle(&g_tmem_pool_h, "relay_tmem_pool");
     g_tmem_owner_slot = -1;
+    /* Immediately clear handoff/lease timers so Home Tiles resume on the very next frame (<16 ms). */
+    atomic_store(&g_last_hbl_pull_tick, 0ULL);
+    atomic_store(&g_tmem_lease_tick, 0ULL);
+    atomic_store(&g_last_game_pkt_ns, 0ULL);
     poc_log("[RELAY] released tmem lease (prev_slot=%d, buffers kept preallocated)", old_owner);
 }
 
@@ -1560,11 +1600,16 @@ static void s2_relay_work_main(void* arg) {
             s2_close_req_handles(&hipc);
             u64 now_tick = armGetSystemTick();
             Result qrc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-            if (g_tmem_owner_slot == (int)slot && s2_is_hbl_pulling(now_tick)) {
+            if (g_tmem_owner_slot == (int)slot &&
+                atomic_load(&g_viewer_active) != 0u &&
+                s2_is_tmem_lease_fresh(now_tick)) {
+                atomic_store(&g_tmem_lease_tick, now_tick);
                 atomic_store(&g_last_hbl_pull_tick, now_tick);
                 qrc = s2_relay_enqueue_h264(in_hdr.flags, in_hdr.width, in_hdr.height, buf_ptr, buf_sz);
                 if (R_SUCCEEDED(qrc)) {
-                    atomic_store(&g_last_hbl_pull_tick, armGetSystemTick());
+                    u64 done_tick = armGetSystemTick();
+                    atomic_store(&g_tmem_lease_tick, done_tick);
+                    atomic_store(&g_last_hbl_pull_tick, done_tick);
                 }
             }
             s2_cmif_write_reply(msg, qrc, NULL, 0, NULL, 0);
@@ -1667,6 +1712,7 @@ static void s2_relay_work_main(void* arg) {
                     } else {
                         g_tmem_owner_slot = (int)slot;
                         g_tmem_lease_gen  = (u32)(atomic_load(&g_h264_cfg_packed) >> 32);
+                        atomic_store(&g_tmem_lease_tick, armGetSystemTick());
                         S2RelayTmemOut out_tmem = {
                             .work_size   = S2_TMEM_WORK_BYTES,
                             .pool_size   = S2_TMEM_POOL_BYTES,
@@ -1690,9 +1736,10 @@ static void s2_relay_work_main(void* arg) {
             bool live_cfg    = (in_wait.target_slot & S2_WAIT_SLOT_FLAG_LIVE_CFG) != 0u;
             u32  target_slot = in_wait.target_slot & 0x7FFFFFFFu;
             u64  now_tick    = armGetSystemTick();
-            u64  prev_pull   = atomic_load(&g_last_hbl_pull_tick);
-            bool stale_wake  = (in_wait.last_seq != 0u && prev_pull != 0ULL && now_tick >= prev_pull &&
-                                armTicksToNs(now_tick - prev_pull) >= 750000000ULL);
+            u64  prev_lease  = atomic_load(&g_tmem_lease_tick);
+            /* last_seq == 0 never triggers stale_wake (allows In-Place Suspend Recovery after 120 ms focus check) */
+            bool stale_wake  = (in_wait.last_seq != 0u && prev_lease != 0ULL && now_tick >= prev_lease &&
+                                armTicksToNs(now_tick - prev_lease) >= 750000000ULL);
 
             if (atomic_load(&g_viewer_active) == 0u ||
                 g_tmem_owner_slot != (int)slot || g_tmem_pool_buf == NULL || stale_wake) {
@@ -1700,6 +1747,7 @@ static void s2_relay_work_main(void* arg) {
             } else if (target_slot >= S2_TMEM_NUM_SLOTS) {
                 s2_cmif_write_reply(msg, MAKERESULT(Module_Libnx, LibnxError_BadInput), NULL, 0, NULL, 0);
             } else {
+                atomic_store(&g_tmem_lease_tick, now_tick);
                 atomic_store(&g_last_hbl_pull_tick, now_tick);
                 mutexLock(&g_nv12_mtx);
                 if (in_wait.last_seq == 0u) {
@@ -1716,10 +1764,10 @@ static void s2_relay_work_main(void* arg) {
                     }
                     u64 now_ns = armTicksToNs(armGetSystemTick());
                     u64 elapsed_ns = (now_ns >= wait_start_ns) ? (now_ns - wait_start_ns) : 0ULL;
-                    if (elapsed_ns >= 35000000ULL) {
+                    if (elapsed_ns >= 20000000ULL) {
                         break;
                     }
-                    Result wrc = condvarWaitTimeout(&g_nv12_cv, &g_nv12_mtx, 35000000ULL - elapsed_ns);
+                    Result wrc = condvarWaitTimeout(&g_nv12_cv, &g_nv12_mtx, 20000000ULL - elapsed_ns);
                     if (R_FAILED(wrc)) {
                         break;
                     }
@@ -1770,6 +1818,9 @@ static void s2_relay_work_main(void* arg) {
                         condvarWakeAll(&g_nv12_read_done_cv);
                         mutexUnlock(&g_nv12_mtx);
                     }
+                    u64 done_tick = armGetSystemTick();
+                    atomic_store(&g_tmem_lease_tick, done_tick);
+                    atomic_store(&g_last_hbl_pull_tick, done_tick);
                     s2_cmif_write_reply(msg, 0, &out_hdr, sizeof(out_hdr), NULL, 0);
                 }
             }
@@ -1890,7 +1941,7 @@ static bool s2_relay_start(Handle control_sess) {
         s2_free_tmem_buffers();
         return false;
     }
-    if (!s2_spawn_thread(&g_relay.work_thr, s2_relay_work_main, &g_relay, 0x10000, 0x2b, -2)) {
+    if (!s2_spawn_thread(&g_relay.work_thr, s2_relay_work_main, &g_relay, 0x10000, 0x2e, -2)) {
         svcCloseHandle(g_relay.stop_write); svcCloseHandle(g_relay.stop_read);
         svcCloseHandle(g_relay.wake_write); svcCloseHandle(g_relay.wake_read);
         s2_free_tmem_buffers();
@@ -2202,6 +2253,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
     int vi2_err_streak = 0;
     int fence_timeout_streak = 0;
     bool discard_stale_slot = false;
+    bool was_h264_suppressed = false;
 
     while (atomic_load(&g_running)) {
         // Check if async sender hit disconnect/error (or USB stopped)
@@ -2219,8 +2271,9 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         u64 now_ns = armTicksToNs(now_tick);
         bool hbl_pulling = s2_is_hbl_pulling(now_tick);
         u64 last_game = atomic_load(&g_last_game_pkt_ns);
-        bool h264_recent = (last_game != 0 && now_ns >= last_game && (now_ns - last_game) < 120000000ULL);
+        bool h264_recent = (last_game != 0 && now_ns >= last_game && (now_ns - last_game) < 80000000ULL);
         if (!hbl_pulling && h264_recent) {
+            was_h264_suppressed = true;
             need_full_refresh = true;
             if (slot_pending) discard_stale_slot = true;
             svcSleepThread(20000000ULL);
@@ -2298,7 +2351,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         u64 post_ns   = armTicksToNs(post_tick);
         hbl_pulling   = s2_is_hbl_pulling(post_tick);
         last_game     = atomic_load(&g_last_game_pkt_ns);
-        h264_recent   = (last_game != 0 && post_ns >= last_game && (post_ns - last_game) < 120000000ULL);
+        h264_recent   = (last_game != 0 && post_ns >= last_game && (post_ns - last_game) < 80000000ULL);
 
         int reading_slot = -1;
         if (hbl_pulling && cap_bytes <= S2_NV12_MAX_BYTES) {
@@ -2351,8 +2404,9 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             }
         }
 
-        // Skip MJPEG encoding while hbl is pulling NV12 or H.264 is recent (< 120ms)
+        // Skip MJPEG encoding while hbl is pulling NV12 or H.264 is recent (< 80ms)
         if (hbl_pulling || h264_recent) {
+            was_h264_suppressed = true;
             discard_stale_slot = true;
             need_full_refresh = true;
             cur_slot  = next_slot;
@@ -2370,11 +2424,23 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             continue;
         }
 
+        if (was_h264_suppressed) {
+            was_h264_suppressed = false;
+            t_start        = armGetSystemTick();
+            frames_enc     = 0;
+            bytes_enc      = 0;
+            frames_drop    = 0;
+            frames_drop_60 = 0;
+        }
+
         // Backpressure: if async TCP sender already has an unsent frame waiting, skip encoding this tick
+        // and count the skip in auto-Q so Wi-Fi 1080p tiles step down instead of silently stalling.
         mutexLock(&sender_ptr->mtx);
         bool sender_full = (sender_ptr->ready_slot >= 0);
         mutexUnlock(&sender_ptr->mtx);
         if (sender_full) {
+            frames_drop++;
+            frames_drop_60++;
             cur_slot  = next_slot;
             cur_fence = next_fence;
             continue;
@@ -2460,7 +2526,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         u64 send_now_tick = armGetSystemTick();
         u64 send_now_ns   = armTicksToNs(send_now_tick);
         u64 send_last_g   = atomic_load(&g_last_game_pkt_ns);
-        bool game_active  = (send_last_g != 0 && send_now_ns >= send_last_g && (send_now_ns - send_last_g) < 120000000ULL);
+        bool game_active  = (send_last_g != 0 && send_now_ns >= send_last_g && (send_now_ns - send_last_g) < 80000000ULL);
         bool hbl_active   = s2_is_hbl_pulling(send_now_tick);
         if (!game_active && !hbl_active && !(sender_ptr->ready_slot >= 0 && sender_ptr->ready_is_h264)) {
             int free_slot = (sender_ptr->sending_slot == 0) ? 1 : 0;
@@ -2542,9 +2608,10 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
                     }
                 } else {
                     u64 avg60 = bytes_enc / ((frames_enc % 180u == 0) ? 180u : (frames_enc % 180u));
-                    if ((frames_drop_60 >= 2u || avg60 > 75000u) && aq > 35) {
+                    int wifi_floor = cur_720 ? 35 : 25;
+                    if ((frames_drop_60 >= 2u || avg60 > 75000u) && aq > wifi_floor) {
                         aq -= 5;
-                        if (aq < 35) aq = 35;
+                        if (aq < wifi_floor) aq = wifi_floor;
                         atomic_store(&g_jpeg_quality, aq);
                     } else if (frames_drop_60 == 0 && avg60 < 52000u && aq < 75) {
                         aq += 5;
@@ -2664,7 +2731,7 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
     }
 
     Thread send_thr;
-    if (!s2_spawn_thread(&send_thr, async_sender_main, &sender, 0x10000, 0x2b, -2)) {
+    if (!s2_spawn_thread(&send_thr, async_sender_main, &sender, 0x10000, 0x2e, -2)) {
         for (int i = 0; i < 2; i++) free(sender.buf[i]);
         mutexUnlock(&g_stream_session_mtx);
         return;
@@ -3054,7 +3121,7 @@ static void audio_thread_main(void* arg) {
 
 static void run_stream_server(void) {
     // Raise main thread from NPDM default 0x3a (58) to unified video stream priority 0x30 (48)
-    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: relay/sender 0x2b > ctrl 0x2c > audio 0x2e > video 0x30).
+    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: ctrl 0x2c > relay/sender/audio 0x2e > video 0x30).
     Result prio_rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30);
     if (R_FAILED(prio_rc)) {
         poc_log("[NET] svcSetThreadPriority(0x30) rc=0x%x", prio_rc);
@@ -3160,7 +3227,7 @@ static void run_stream_server(void) {
 
             int nodelay = 1;
             setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            int sndbuf = 0x80000;
+            int sndbuf = s2_query_is_ethernet() ? 0x80000 : 0x20000;
             setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
             struct timeval sndto = { .tv_sec = 5, .tv_usec = 0 };
             setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));

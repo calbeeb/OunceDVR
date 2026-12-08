@@ -2,140 +2,88 @@
 
 ## About
 
-This repo makes use of [exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) to hook into native Switch 2 & Switch 2 Edition games and capture 1080p60 video, alongside `auddmg:u` and `audsmx:u` for 48kHz 16-bit stereo audio, and streams both to a client over TCP.
+A screen & audio capture program designed to provide near feature-parity with a dedicated capture card wirelessly, with no extra hardware required.
 
-This README is human-written, but the code & research behind this project are **significantly AI-assisted**.
+[exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) is used to access a game's encoder session, capturing 1080p video at up to 120fps and additionally using `auddmg:u` and `audsmx:u` for 48kHz 16-bit stereo audio. Both are streamed to a client over TCP/USB.
 
-Only tested with:
-* a v23.0.1 Switch 2 jailbroken through kurumuz's [ns2jb](https://gitlab.com/kurumuz/ns2jb) & through rushinz's [seedsow-semi-untethered](https://gitlab.com/rushinz/seedsow-semi-untethered)
-* kaiHEN 20261201.1
-* Gameplay rendered at 1080p/1440p & 60fps (Mario Kart World, Nintendo Switch Sports Resort, Legends Z-A Switch 2 Edition)
-* Windows client
+This README is human-written, but the code & research behind this project is significantly AI-assisted.
 
 ## Features
 
-* Streams H.264 video and stereo audio to a connected client
-    * 1920x1080 capture at 60fps with bitrates between 2Mbps and 24Mbps
-    * 48kHz & 16-bit audio with volume controls
-* Connection via TCP
-  * A client can connect over a network to the Switch 2 using TCP, this supports seamlessly swapping between docked and handheld modes.
-  * Swapping between ethernet & wireless connections should automatically use the correct IP, and only the client will need to be restarted
+* Streams H.264 video and stereo audio to a connected client in games
+  * 1920x1080 capture at up to 120fps with bitrates between 6Mbps and 100Mbps (upper limits only recommended for USB/ethernet connections)
+  * 48kHz & 16-bit audio with volume controls
+* Tiled MJPEG video capture on the HOME menu
+  * The screen is divided into tiles that are sent to the client. Tiles are only sent to the client when they change, so bandwidth usage is at most ~50Mbps rather than 200Mbps
+  * 1080p (50-60fps) or 720p (60fps) capture on the HOME menu
+  * Allows for every part of the system to be streamed, even OS overlays like the keyboard or controller selection 
+* Connection via TCP or USB
+  * A client can connect over a network to the Switch 2 using TCP, this supports seamlessly swapping between docked and handheld modes
+  * Swapping between ethernet & wireless connections should automatically use the correct IP, and the client can simply connect to the new IP
+  * The Switch 2 can be connected to the client through its bottom USB-C port, bypassing the requirement for an uncongested wireless network or ethernet.
 * Client options:
-  * Via GUI with `client-GUI.py`/`client-GUI.exe`, or through a terminal with `ffplay-client.py`. Live controls through buttons and key inputs respectively.
-  * (Upcoming) Via OBS as a browser source, with live controls through a custom browser dock
-* On-device configuration:
-    * `OunceDVR-config.nro` allows for changing various stream options and checking plugin status 
-* Switching apps and visiting the home menu are handled safely
-    * The capture method used is not able to function on the home screen or during a game's black boot screen, but deals with these transitions safely to prevent system panics
+  * Directly through a GUI with an executable, no required installations. Live FPS, bitrate, and capture mode are reported, and all settings can be configured from within the app. 
+  * (Upcoming) Via OBS with a provided plugin
 * Works in both docked and handheld mode
     * Stream continues without issue when swapping between docked and handheld, and minimal performance is lost when streaming in handheld mode.
 
 ## Known Issues
 
-* Home menu is currently not captured
-  * This is a limitation of how capture is done, requiring that a game is running to provide encoder access. Methods to include home menu capture are being explored
-* Only Switch 2 games are supported
-  * Currently a limitation of stock kaiHEN, future updates should allow for patches to apply to Switch 1 games. Once implemented the project should be able to work on all games, though Switch 1 game capture has not been tested.
-* Stream resolution cannot exceed 1080p or 60fps
-  * Unfortunately a hardware limitation, as the system module `gsv:s1` used hard caps encoder output to 1080p and there isn't enough performance to push higher resolutions or framerates either way.
-* USB support is gone
-  * An intentional change with it seeming to be a niche option. Its removal is just to simplify testing, and may come back in future updates.
-
-Only a small subset of Switch 2/Switch 2 Edition games have been tested; please reach out with logs & details on what visually went wrong in the client/on the Switch 2 (either create an issue on the repo or contact over discord). 
+* Stream resolution cannot exceed 1080p
+  * This is unfortunately a limitation of the Switch 2's OS, as its encoder is capped to exactly enough pixels per frame to encode 1080p. Ways to bypass this are being explored, but would likely be limited to 1440p60/4K30 if any pan out.
 
 ## Installation
 
 ### Switch 2 Installation
-Make sure you are successfully able to boot into kaiHEN before attempting installation. Requires kaiHEN 20261201.1 or later
+Make sure you are successfully able to boot into kaiHEN before attempting installation. Requires modified kaiHEN installation, provided in releases.
 
-1. Download `OunceDVR-module.nso` (and optionally `OunceDVR-config.nro`) and `subsdk9` from the latest release 
-2. Copy `OunceDVR-module.nso` to `sdmc:/kaihen/plugins`, creating the `plugins` folder if needed. (if downloaded, copy `OunceDVR-config.nro` to `sdmc:/switch/OunceDVR`)
-    * If updating or replacing `OunceDVR-module.nso`, delete `sdmc:/kaihen/plugin-packages/OunceDVR-module.nsp`. You currently must reboot for changes to take effect
-3. For each game you want to stream, copy `subsdk9` to `sdmc:/kaihen/contents/<TITLE_ID>/exefs/`, replacing `<TITLE_ID>`. The install path for Mario Kart World would be `sdmc:/kaihen/contents/0400C3F00006E000/exefs/` for example.
-    * Currently, this must be done for each game individually. Updates may add functionality to do this semi-automatically through `OunceDVR-config.nro`, or be applied globally if kaiHEN updates to allow this
+1. Download `switch2.zip` and extract its contents
+2. Backup `sdmc:/kaihen/` as some files are replaced (see below).
+3. Copy the contents of the `switch2.zip` to the root of your Switch 2's SD card
+4. Delete `sdmc:/kaihen/plugin-packages/OunceDVR-module.nsp` if it exists
+
+Until some features are added to kaiHEN, some files are replaced with patched versions. These versions will be kept as up-to-date as possible
+* `/kaihen/bin/game/main` is replaced.
+    * This is from an [ounce-hbloader](https://github.com/calbeeb/ounce-hbloader-dvr) fork used to enable H.264 streaming of homebrew applications. This feature will not be integrated into future ounce-hbloader updates, so the fork will be updated in line with the upstream branch.
+* `/kaihen/bin/hen/main` is replaced.
+    * This is from a [kaiHEN fork](https://github.com/calbeeb/kaihen-dvr) used to enable global loading of subsdks. The feature may be integrated into future kaiHEN releases, at which point the readme & latest release will be updated.  
 
 ### Client Installation
 
-Download `stream-client.zip` from the latest release, and extract all the files within to the same folder.
+Download `stream_client-<PLATFORM>.zip` from the latest release according to the device you're on, and extract all the files within to the same folder.
 
 ## Usage
 
 ### Switch 2 Usage
  
-With the correct files on the SD card, the stream should be available as soon as a game with a `subsdk9` patch is launched. Plugin status can be checked with `OunceDVR-config.nro` (checking if specific games are enabled is not yet implemented)
-
-#### Streamer Config
-
-`OunceDVR-module.nso` ships with all features enabled and default values for video & audio stream ports, but these can be edited at `sdmc:/switch/OunceDVR/streamer.cfg`. 
-If the file does not exist it will be created on first load, and any changes require a restart to apply.
-If any issues are found the default values will be used and the problematic line will be logged in `sdmc:/switch/OunceDVR/logs/streamer.log`
-The default `sdmc:/switch/OunceDVR/streamer.cfg` is as seen below:
-
-```
-# OunceDVR boot configuration
-# Booleans accept: true, false, 1, 0
-# Ports accept: 1-65535 (video_port and audio_port must differ)
-# Delete this file to regenerate defaults.
-streaming_enabled = true
-audio_enabled = true
-video_port = 8080
-audio_port = 8081
-```
+With the correct files on the SD card, the stream should be available as soon as you have run your exploit again.
 
 ### Client Usage
-For GUI interface usage:
-1. Open `client-GUI.py`
-2. Enter your console's IP address
-3. Change the starting volume or toggle audio streaming as required
-4. Click start! The stream client will open and connect to your console, and the GUI will switch to its controls. Capture will display as soon as a game with `subsdk9` patched in has launched.
-  * Change volume and bitrate with their sliders, by scrolling or by click & drag
-  * Mute/unmute the stream with a button
-5. When you're done streaming, or want to change connection settings, use the provided button to cleanly close the stream. Alternatively, press `Esc` or `q` whilst focused on the stream window to do the same.
 
-[CustomTKinter](https://github.com/TomSchimansky/CustomTkinter) is required for the GUI.
+Run the executable for your platform, enter your Switch 2's IP (or select the USB-C connection mode), adjust any settings, then click connect.
+Move your mouse in the window to show quick acess buttons for settings, or open them by pressing `Tab`:
 
-For `ffplay-client.py`: 
-1. Ensure `ffmpeg` is installed
-2. Run `python ffplay-client.py <SWITCH2-IP>`
-    * Press `Up/Down Arrow` to increase and decrease stream volume in steps of 5%.
-    * Press `+/-` or `[/]` to increase and decrease the bitrate in steps of 2Mbps.
-    * Press `m` to mute/unmute the stream. 
-    * Controls require you to click on the terminal first.
-3. Press `Esc` or `q` to quit the stream.
+* Bitrate: Adjusts the quality of the stream and how much data will be transferred. Options above 20M are only recommended when:
+  * The Switch 2 is connected via USB-C
+  * Either the Switch 2 or the client device is connected via ethernet, and the other device has a strong and uncongested 5Ghz connection
+  * Both devices are connected via ethernet
+* Resolution: only applies to the "Home Tiles" capture method. Select 720p if your network sometimes struggles with the 50Mbps required by 1080p, or you'd like a more consistent 60fps
+* Idle USB-C: setting to off allows other apps to make use of the USB-C port when no stream client is connected 
 
 ## Building
-Only tested on Windows.
-Ensure you have installed [devkitPro](https://devkitpro.org/) and [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) properly.
-
-### MSYS2/Bash
-Run `make` in `stream-conf/` and `stream-module` to build `OunceDVR-config.nro` and `OunceDVR-module.nso`.
-Building `subsdk9` is not yet implemented
-
-### Powershell
-Run `.\build.ps1` in `stream-conf/`, `stream-module/`, and `stream-hook/` to build `OunceDVR-config.nro`, `OunceDVR-module.nso`, and `subsdk9` respectively
-
-## Untested Environments
-The following are some environments I have not tested the project in, and would love feedback on! Feel free to reach out to me in the r/switch2hacks discord and let me know how things work out, especially if part of your setup matches anything below.
-
-* Other Switch 2/Switch 2 Edition games:
-  * Only tested with Mario Kart World, Nintendo Switch Sports Resort, and Pokémon Legends: Z-A - Nintendo Switch 2 Edition.
-  * Feedback on compatibility with other games, as well as compatibility with games running at 1440p, 4K, or 120fps
+To-do
 
 ## Credits
 
-* **[exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce)** (ouncebrew, GPLv2 License) - Switch 2 `subsdk9` hooking framework used by `stream-hook/`, forked from **[exlaunch](https://github.com/shadowninja108/exlaunch)** (shadowninja108) and incorporating **oss-rtld** (Thog, ISC License).
+* **[exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce)** (ouncebrew, GPLv2 License) - Switch 2 `subsdk9` hooking framework used by `ounce-subsdk/`, forked from **[exlaunch](https://github.com/shadowninja108/exlaunch)** (shadowninja108) and incorporating **oss-rtld** (Thog, ISC License).
 * **[kaiHEN](https://github.com/ouncebrew/kaihen)** (kaiHEN contributors, ISC License) - Switch 2 homebrew & background plugin runtime (`libkaihen_plugin` / `libkaihen`).
 * **[libounce](https://github.com/ouncebrew/ounce-devkit)** (libounce contributors & libnx Authors, ISC License) - Switch 2 system service and kernel bindings (`libounce_core`).
 * **[devkitPro](https://devkitpro.org/)** - `devkitA64` toolchain and `elf2nso` / `switch-tools`.
 * **[ns2jb](https://gitlab.com/kurumuz/ns2jb)** (kurumuz) - Userland entrypoint used during testing.
 * **[seedsow-semi-untethered](https://gitlab.com/rushinz/seedsow-semi-untethered)** (rushinz) - Userland entrypoint used during testing.
 * **[SwitchBrew](https://switchbrew.org/)** - Horizon OS service documentation.
-* **PC Client Dependencies:**
-  * [FFmpeg / ffplay](https://ffmpeg.org/)
-  * [NumPy](https://numpy.org/) (BSD 3-Clause, optional for audio volume scaling)
-  * [CustomTKinter](https://github.com/TomSchimansky/CustomTkinter)
 
 ## License
 
-* `stream-module/`, `stream-conf/`, and `client/` are licensed under the **MIT License** (see [LICENSE](LICENSE)).
-* `stream-hook/` (`subsdk9`) is built on [exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) and is licensed under the **GNU General Public License v2.0** (see [stream-hook/LICENSE](stream-hook/LICENSE)).
+* `stream-module/` and `client/` are licensed under the **MIT License** (see [LICENSE](LICENSE)).
+* `stream-hook/` (`subsdk9`) is built on [exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) and is licensed under the **GNU General Public License v2.0** (see [ounce-subsdk/LICENSE](ounce-subsdk/LICENSE)).

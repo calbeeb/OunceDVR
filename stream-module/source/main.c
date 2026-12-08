@@ -76,6 +76,8 @@ _Static_assert(sizeof(S2DeltaTileHdr) == 12, "S2DeltaTileHdr size");
 #define S2_RELAY_CMD_GET_SETTINGS  10u
 #define S2_RELAY_CMD_SET_USB_PAUSE 11u
 #define S2_RELAY_MAX_SESSIONS      8u
+#define S2_WAIT_SLOT_FLAG_LIVE_CFG 0x80000000u
+#define S2_NV12_STRIDE_CFG_DIRTY   0x80000000u
 #define S2_NV12_MAX_BYTES         0x32A000u // 1920x1080 NV12 (stride 2048): Y 0x21C000 + UV 0x10E000
 #define S2_TMEM_WORK_BYTES        0x2000000u // 32 MiB, 2 MiB aligned (matches s2-hbl-h264 1080p60)
 #define S2_TMEM_POOL_BYTES        0xA00000u  // 10 MiB, 2 MiB aligned (>= 3 * 0x32A000 = 0x97E000)
@@ -152,6 +154,20 @@ static int           g_usb_pause_owner_slot = -1;
 static atomic_uint   g_usb_last_state   = 0u;
 static atomic_uint   g_h264_saved_mbps  = 14u; /* user's preferred/USB bitrate saved in INI */
 static atomic_ullong g_h264_cfg_packed  = (1ULL << 32) | 14000000ULL; /* (cfg_gen << 32) | active bitrate_bps */
+static atomic_uint   g_wifi_stall_streak = 0u;
+static atomic_ullong g_wifi_stepdown_ns  = 0ULL;
+static atomic_bool   g_settings_dirty    = false;
+static atomic_ullong g_settings_dirty_ns = 0ULL;
+static atomic_bool   g_settings_loaded   = false;
+static atomic_bool   g_scoop_audio_busy  = false;
+
+static void s2_wake_nv12_waiters(void);
+static void s2_wake_active_sender_for_shutdown(void);
+
+static void s2_wifi_reset_stepdown(void) {
+    atomic_store(&g_wifi_stall_streak, 0u);
+    atomic_store(&g_wifi_stepdown_ns, armTicksToNs(armGetSystemTick()));
+}
 
 static u32 s2_set_bitrate_mbps_ex(u32 mbps, bool update_saved) {
     if (mbps < 2u)   mbps = 2u;
@@ -169,6 +185,7 @@ static u32 s2_set_bitrate_mbps_ex(u32 mbps, bool update_saved) {
         if (next_gen == 0u) next_gen = 1u;
         unsigned long long desired = ((unsigned long long)next_gen << 32) | (unsigned long long)new_bps;
         if (atomic_compare_exchange_weak(&g_h264_cfg_packed, &prev, desired)) {
+            s2_wake_nv12_waiters();
             return next_gen;
         }
     }
@@ -190,22 +207,29 @@ static u32 s2_get_active_bitrate_mbps(void) {
 }
 
 static void s2_load_settings_ini(void) {
-    FILE* f = fopen(S2_SETTINGS_PATH, "r");
-    if (!f) f = fopen(S2_SETTINGS_PREV_PATH, "r");
-    if (!f) f = fopen(S2_SETTINGS_LEGACY_PATH, "r");
-    if (!f) return;
-    char line[128];
-    while (fgets(line, sizeof(line), f)) {
-        int val = 0;
-        if (sscanf(line, "usb=%d", &val) == 1) {
-            atomic_store(&g_usb_enabled, val != 0);
-        } else if (sscanf(line, "home_720p=%d", &val) == 1) {
-            atomic_store(&g_mjpeg_720p, val != 0);
-        } else if (sscanf(line, "bitrate=%d", &val) == 1 && val >= 2 && val <= 100) {
-            s2_set_bitrate_mbps((u32)val);
+    mutexLock(&g_settings_mtx);
+    if (!atomic_load(&g_settings_dirty)) {
+        FILE* f = fopen(S2_SETTINGS_PATH, "r");
+        if (!f) f = fopen(S2_SETTINGS_PREV_PATH, "r");
+        if (!f) f = fopen(S2_SETTINGS_LEGACY_PATH, "r");
+        if (f) {
+            char line[128];
+            while (fgets(line, sizeof(line), f)) {
+                if (atomic_load(&g_settings_dirty)) break;
+                int val = 0;
+                if (sscanf(line, "usb=%d", &val) == 1) {
+                    atomic_store(&g_usb_enabled, val != 0);
+                } else if (sscanf(line, "home_720p=%d", &val) == 1) {
+                    atomic_store(&g_mjpeg_720p, val != 0);
+                } else if (sscanf(line, "bitrate=%d", &val) == 1 && val >= 2 && val <= 100) {
+                    s2_set_bitrate_mbps((u32)val);
+                }
+            }
+            fclose(f);
         }
     }
-    fclose(f);
+    atomic_store(&g_settings_loaded, true);
+    mutexUnlock(&g_settings_mtx);
 }
 
 static void s2_save_settings_ini(void) {
@@ -226,6 +250,42 @@ static void s2_save_settings_ini(void) {
         rename(tmp_path, S2_SETTINGS_PATH);
     }
     mutexUnlock(&g_settings_mtx);
+}
+
+static void s2_mark_settings_dirty(void) {
+    atomic_store(&g_settings_dirty_ns, armTicksToNs(armGetSystemTick()));
+    atomic_store(&g_settings_dirty, true);
+}
+
+static void s2_flush_settings_if_due(bool force) {
+    if (!atomic_load(&g_settings_dirty)) return;
+    if (!force) {
+        u64 now_ns   = armTicksToNs(armGetSystemTick());
+        u64 dirty_ns = atomic_load(&g_settings_dirty_ns);
+        if (now_ns >= dirty_ns && (now_ns - dirty_ns) < 1000000000ULL) {
+            return;
+        }
+    }
+    if (atomic_exchange(&g_settings_dirty, false)) {
+        s2_save_settings_ini();
+    }
+}
+
+static Result s2_scoop_try_open(S2AudioSession* sess) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_scoop_audio_busy, &expected, true)) {
+        return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+    }
+    Result rc = s2_audio_session_open(sess);
+    if (R_FAILED(rc)) {
+        atomic_store(&g_scoop_audio_busy, false);
+    }
+    return rc;
+}
+
+static void s2_scoop_close(S2AudioSession* sess) {
+    s2_audio_session_close(sess);
+    atomic_store(&g_scoop_audio_busy, false);
 }
 static Mutex       g_srv_fd_mtx;
 static int         g_stream_srv_fd = -1;
@@ -253,7 +313,10 @@ static void s2_request_graceful_shutdown(void) {
     if (g_audio_cli_fd >= 0)  shutdown(g_audio_cli_fd, SHUT_RDWR);
     if (g_ctrl_cli_fd >= 0)   shutdown(g_ctrl_cli_fd, SHUT_RDWR);
     mutexUnlock(&g_srv_fd_mtx);
+    s2_wake_nv12_waiters();
+    s2_wake_active_sender_for_shutdown();
     s2_usb_stop_session();
+    s2_usb_cancel_ep_out_safe();
 }
 static atomic_uint g_viewer_active = 0;
 static atomic_ullong g_last_game_pkt_ns = 0;
@@ -278,6 +341,13 @@ static u16         g_nv12_height = 0;
 static u32         g_nv12_stride = 0;
 static atomic_uint g_nv12_seq = 0;
 static atomic_bool g_nv12_ready = false;
+
+static void s2_wake_nv12_waiters(void) {
+    mutexLock(&g_nv12_mtx);
+    condvarWakeAll(&g_nv12_cv);
+    condvarWakeAll(&g_nv12_read_done_cv);
+    mutexUnlock(&g_nv12_mtx);
+}
 
 static int         g_tmem_owner_slot = -1;
 static u32         g_tmem_lease_gen  = 0u;
@@ -332,7 +402,7 @@ static void free_tmem_buffer_safe(u8** pbuf, const char* label) {
     bool rw_restored = false;
     u32 last_perm = 0;
     u32 last_attr = 0;
-    int max_iters = atomic_load(&g_running) ? 100 : 1;
+    int max_iters = atomic_load(&g_running) ? 100 : 50;
     for (int i = 0; i < max_iters; i++) {
         MemoryInfo mi = {0};
         u32 pi = 0;
@@ -344,7 +414,7 @@ static void free_tmem_buffer_safe(u8** pbuf, const char* label) {
             rw_restored = true;
             break;
         }
-        if (i + 1 < max_iters && atomic_load(&g_running)) {
+        if (i + 1 < max_iters) {
             svcSleepThread(5000000ULL);
         }
     }
@@ -383,8 +453,7 @@ static bool s2_spawn_thread(Thread* t, ThreadFunc entry, void* arg, size_t stack
 static bool s2_query_is_ethernet(void) {
     bool is_eth = false;
     mutexLock(&g_nifm_mtx);
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_Admin)) ||
-        R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
         NifmInternetConnectionType conn_type = NifmInternetConnectionType_WiFi;
         u32 wifi_str = 0;
         NifmInternetConnectionStatus conn_st = NifmInternetConnectionStatus_ConnectingUnknown1;
@@ -412,8 +481,7 @@ static u32 s2_query_current_ip_cached(void) {
         return cached;
     }
     u32 ip = 0u;
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_Admin)) ||
-        R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
         if (R_FAILED(nifmGetCurrentIpAddress(&ip))) {
             ip = 0u;
         }
@@ -436,6 +504,7 @@ static int s2_accept_with_ip_watch(int srv, u32 bound_ip, bool* out_rebind, u32*
         int pr = poll(&pfd, 1, 500);
         if (!atomic_load(&g_running)) return -1;
         if (pr == 0) {
+            s2_flush_settings_if_due(false);
             u32 cur_ip = s2_query_current_ip_cached();
             if (cur_ip != bound_ip) {
                 if (out_rebind) *out_rebind = true;
@@ -747,7 +816,7 @@ static void ctrl_thread_main(void* arg) {
                 int r = atoi(line + 4);
                 bool want_720 = (r <= 720);
                 atomic_store(&g_mjpeg_720p, want_720);
-                s2_save_settings_ini();
+                s2_mark_settings_dirty();
                 const char* resp = want_720 ? "OK RES=720\n" : "OK RES=1080\n";
                 tcp_send_all(cli, resp, strlen(resp));
                 poc_log("[CTRL] set Home tiles res=%s", want_720 ? "720p" : "1080p");
@@ -755,8 +824,9 @@ static void ctrl_thread_main(void* arg) {
                 int mbps = atoi(line + 8);
                 if (mbps < 2)   mbps = 2;
                 if (mbps > 100) mbps = 100;
+                s2_wifi_reset_stepdown();
                 s2_set_bitrate_mbps((u32)mbps);
-                s2_save_settings_ini();
+                s2_mark_settings_dirty();
                 char resp[32];
                 snprintf(resp, sizeof(resp), "OK BITRATE=%d\n", mbps);
                 tcp_send_all(cli, resp, strlen(resp));
@@ -764,7 +834,7 @@ static void ctrl_thread_main(void* arg) {
             } else if (strncmp(line, "USB ", 4) == 0) {
                 bool want_usb = (atoi(line + 4) != 0);
                 atomic_store(&g_usb_enabled, want_usb);
-                s2_save_settings_ini();
+                s2_mark_settings_dirty();
                 const char* resp = want_usb ? "OK USB=1\n" : "OK USB=0\n";
                 tcp_send_all(cli, resp, strlen(resp));
                 poc_log("[CTRL] set USB=%d", want_usb ? 1 : 0);
@@ -1086,6 +1156,19 @@ static Mutex        g_active_sender_mtx;
 static Mutex        g_stream_session_mtx;
 static AsyncSender* g_active_sender = NULL;
 
+static void s2_wake_active_sender_for_shutdown(void) {
+    mutexLock(&g_active_sender_mtx);
+    AsyncSender* s = g_active_sender;
+    if (s) {
+        mutexLock(&s->mtx);
+        s->stop = true;
+        condvarWakeAll(&s->cv);
+        condvarWakeAll(&s->cv_space);
+        mutexUnlock(&s->mtx);
+    }
+    mutexUnlock(&g_active_sender_mtx);
+}
+
 static void async_sender_main(void* varg) {
     AsyncSender* s = (AsyncSender*)varg;
     while (true) {
@@ -1129,12 +1212,12 @@ static void async_sender_main(void* varg) {
 }
 
 static void s2_wifi_note_wait(u64 wait_ns, u64 now_ns, bool hard_timeout) {
-    static u32 s_wifi_stall_streak = 0u;
-    static u64 s_wifi_stepdown_ns  = 0ULL;
     if (hard_timeout || wait_ns >= 150000000ULL) {
-        s_wifi_stall_streak = hard_timeout ? 3u : (s_wifi_stall_streak + 1u);
-        if (s_wifi_stall_streak >= 3u &&
-            (s_wifi_stepdown_ns == 0ULL || (now_ns >= s_wifi_stepdown_ns && (now_ns - s_wifi_stepdown_ns) >= 3000000000ULL))) {
+        u32 streak = hard_timeout ? 3u : (atomic_load(&g_wifi_stall_streak) + 1u);
+        atomic_store(&g_wifi_stall_streak, streak);
+        u64 last_step = atomic_load(&g_wifi_stepdown_ns);
+        if (streak >= 3u &&
+            (last_step == 0ULL || (now_ns >= last_step && (now_ns - last_step) >= 5000000000ULL))) {
             u32 cur_mbps = (u32)(atomic_load(&g_h264_cfg_packed) & 0xFFFFFFFFULL) / 1000000u;
             u32 next_mbps = (cur_mbps > 14u) ? 14u :
                             (cur_mbps > 10u) ? 10u :
@@ -1143,14 +1226,14 @@ static void s2_wifi_note_wait(u64 wait_ns, u64 now_ns, bool hard_timeout) {
                             (cur_mbps > 4u)  ? 4u  : cur_mbps;
             if (next_mbps < cur_mbps) {
                 s2_set_bitrate_mbps_transient(next_mbps);
-                s_wifi_stepdown_ns = now_ns;
+                atomic_store(&g_wifi_stepdown_ns, now_ns);
                 poc_log("[RELAY] Wi-Fi backpressure (%lu ms); auto-stepping H264 %u -> %u Mbps",
                         (unsigned long)(wait_ns / 1000000ULL), cur_mbps, next_mbps);
             }
-            s_wifi_stall_streak = 0u;
+            atomic_store(&g_wifi_stall_streak, 0u);
         }
     } else if (wait_ns < 50000000ULL) {
-        s_wifi_stall_streak = 0u;
+        atomic_store(&g_wifi_stall_streak, 0u);
     }
 }
 
@@ -1168,15 +1251,18 @@ static Result s2_relay_enqueue_h264(u16 flags, u16 w, u16 h, const void* data, s
 
     mutexLock(&s->mtx);
     // Wait up to 2s for previous H.264 packet to be dequeued; never silently overwrite an unsent H.264 NAL!
+    // Refresh g_last_hbl_pull_tick while legitimately blocked on Wi-Fi backpressure so Home MJPEG doesn't wake up.
     u64 wait_start = armTicksToNs(armGetSystemTick());
-    while (!s->stop && !s->error && s->ready_slot >= 0) {
-        if (armTicksToNs(armGetSystemTick()) - wait_start > 2000000000ULL) break;
+    while (atomic_load(&g_running) && !s->stop && !s->error && s->ready_slot >= 0) {
+        u64 cur_tick = armGetSystemTick();
+        atomic_store(&g_last_hbl_pull_tick, cur_tick);
+        if (armTicksToNs(cur_tick) - wait_start > 2000000000ULL) break;
         condvarWaitTimeout(&s->cv_space, &s->mtx, 20000000ULL);
     }
     u64 wait_end = armTicksToNs(armGetSystemTick());
     u64 wait_ns  = (wait_end >= wait_start) ? (wait_end - wait_start) : 0ULL;
     bool is_wifi = !s->is_usb && !s->is_ethernet;
-    if (s->stop || s->error) {
+    if (!atomic_load(&g_running) || s->stop || s->error) {
         mutexUnlock(&s->mtx);
         mutexUnlock(&g_active_sender_mtx);
         return MAKERESULT(Module_Libnx, LibnxError_IoError);
@@ -1472,11 +1558,14 @@ static void s2_relay_work_main(void* arg) {
             const void* buf_ptr = hipcGetBufferAddress(&hipc.data.send_buffers[0]);
             size_t      buf_sz  = hipcGetBufferSize(&hipc.data.send_buffers[0]);
             s2_close_req_handles(&hipc);
-            Result qrc = 0;
-            if (g_tmem_owner_slot == (int)slot) {
-                atomic_store(&g_last_hbl_pull_tick, armGetSystemTick());
+            u64 now_tick = armGetSystemTick();
+            Result qrc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+            if (g_tmem_owner_slot == (int)slot && s2_is_hbl_pulling(now_tick)) {
+                atomic_store(&g_last_hbl_pull_tick, now_tick);
                 qrc = s2_relay_enqueue_h264(in_hdr.flags, in_hdr.width, in_hdr.height, buf_ptr, buf_sz);
-                atomic_store(&g_last_hbl_pull_tick, armGetSystemTick());
+                if (R_SUCCEEDED(qrc)) {
+                    atomic_store(&g_last_hbl_pull_tick, armGetSystemTick());
+                }
             }
             s2_cmif_write_reply(msg, qrc, NULL, 0, NULL, 0);
         } else if (valid && hipc.meta.type == CmifCommandType_Request &&
@@ -1598,13 +1687,20 @@ static void s2_relay_work_main(void* arg) {
             memcpy(&in_wait, data, sizeof(in_wait));
             s2_close_req_handles(&hipc);
 
+            bool live_cfg    = (in_wait.target_slot & S2_WAIT_SLOT_FLAG_LIVE_CFG) != 0u;
+            u32  target_slot = in_wait.target_slot & 0x7FFFFFFFu;
+            u64  now_tick    = armGetSystemTick();
+            u64  prev_pull   = atomic_load(&g_last_hbl_pull_tick);
+            bool stale_wake  = (in_wait.last_seq != 0u && prev_pull != 0ULL && now_tick >= prev_pull &&
+                                armTicksToNs(now_tick - prev_pull) >= 750000000ULL);
+
             if (atomic_load(&g_viewer_active) == 0u ||
-                g_tmem_owner_slot != (int)slot || g_tmem_pool_buf == NULL) {
+                g_tmem_owner_slot != (int)slot || g_tmem_pool_buf == NULL || stale_wake) {
                 s2_cmif_write_reply(msg, MAKERESULT(Module_Libnx, LibnxError_NotInitialized), NULL, 0, NULL, 0);
-            } else if (in_wait.target_slot >= S2_TMEM_NUM_SLOTS) {
+            } else if (target_slot >= S2_TMEM_NUM_SLOTS) {
                 s2_cmif_write_reply(msg, MAKERESULT(Module_Libnx, LibnxError_BadInput), NULL, 0, NULL, 0);
             } else {
-                atomic_store(&g_last_hbl_pull_tick, armGetSystemTick());
+                atomic_store(&g_last_hbl_pull_tick, now_tick);
                 mutexLock(&g_nv12_mtx);
                 if (in_wait.last_seq == 0u) {
                     in_wait.last_seq = atomic_load(&g_nv12_seq);
@@ -1629,8 +1725,9 @@ static void s2_relay_work_main(void* arg) {
                     }
                 }
 
-                if (atomic_load(&g_viewer_active) == 0u ||
-                    (u32)(atomic_load(&g_h264_cfg_packed) >> 32) != g_tmem_lease_gen) {
+                bool cfg_changed = ((u32)(atomic_load(&g_h264_cfg_packed) >> 32) != g_tmem_lease_gen);
+                if (!atomic_load(&g_running) || atomic_load(&g_viewer_active) == 0u ||
+                    (!live_cfg && cfg_changed)) {
                     mutexUnlock(&g_nv12_mtx);
                     s2_cmif_write_reply(msg, MAKERESULT(Module_Libnx, LibnxError_NotInitialized), NULL, 0, NULL, 0);
                 } else {
@@ -1660,8 +1757,12 @@ static void s2_relay_work_main(void* arg) {
                     }
                     mutexUnlock(&g_nv12_mtx);
 
+                    if (live_cfg && cfg_changed) {
+                        out_hdr.stride |= S2_NV12_STRIDE_CFG_DIRTY;
+                    }
+
                     if (src_ptr != NULL && copy_bytes > 0u) {
-                        u8* dst = g_tmem_pool_buf + (size_t)in_wait.target_slot * S2_TMEM_SLOT_STRIDE;
+                        u8* dst = g_tmem_pool_buf + (size_t)target_slot * S2_TMEM_SLOT_STRIDE;
                         memcpy(dst, src_ptr, copy_bytes);
                         armDCacheFlush(dst, copy_bytes);
                         mutexLock(&g_nv12_mtx);
@@ -1698,24 +1799,35 @@ static void s2_relay_work_main(void* arg) {
             S2RelaySettings in_set;
             memcpy(&in_set, data, sizeof(in_set));
             s2_close_req_handles(&hipc);
+            mutexLock(&g_settings_mtx);
             atomic_store(&g_usb_enabled, in_set.usb_enabled != 0u);
             atomic_store(&g_mjpeg_720p, in_set.home_720p != 0u);
             if (in_set.bitrate_mbps >= 2u && in_set.bitrate_mbps <= 100u) {
+                s2_wifi_reset_stepdown();
                 s2_set_bitrate_mbps(in_set.bitrate_mbps);
             }
-            s2_save_settings_ini();
+            s2_mark_settings_dirty();
+            atomic_store(&g_settings_loaded, true);
+            mutexUnlock(&g_settings_mtx);
             poc_log("[RELAY] SET_SETTINGS usb=%u 720p=%u br=%uM",
                     in_set.usb_enabled ? 1u : 0u, in_set.home_720p ? 1u : 0u, in_set.bitrate_mbps);
             s2_cmif_write_reply(msg, 0, NULL, 0, NULL, 0);
         } else if (valid && hipc.meta.type == CmifCommandType_Request &&
                    inh->command_id == S2_RELAY_CMD_GET_SETTINGS) {
             s2_close_req_handles(&hipc);
+            for (int w = 0; w < 50 && !atomic_load(&g_settings_loaded) &&
+                 armTicksToNs(armGetSystemTick()) >= 25000000000ULL &&
+                 atomic_load(&g_running); w++) {
+                s2_sleep_ms(10u);
+            }
+            mutexLock(&g_settings_mtx);
             S2RelaySettings out_set = {
                 .usb_enabled  = atomic_load(&g_usb_enabled) ? 1u : 0u,
                 .home_720p    = atomic_load(&g_mjpeg_720p) ? 1u : 0u,
                 .bitrate_mbps = atomic_load(&g_h264_saved_mbps),
                 .usb_state    = atomic_load(&g_usb_last_state),
             };
+            mutexUnlock(&g_settings_mtx);
             s2_cmif_write_reply(msg, 0, &out_set, sizeof(out_set), NULL, 0);
         } else if (valid && hipc.meta.type == CmifCommandType_Request &&
                    inh->command_id == S2_RELAY_CMD_SET_USB_PAUSE &&
@@ -1769,10 +1881,8 @@ static bool s2_relay_start(Handle control_sess) {
     mutexInit(&g_relay.sess_mtx);
     for (u32 i = 0; i < S2_RELAY_MAX_SESSIONS; i++) g_relay.sessions[i] = INVALID_HANDLE;
 
-    s2_prealloc_tmem_buffers();
-
+    /* TMEM buffers are allocated lazily on single-threaded ACQUIRE_TMEM so ready_event fires <5ms. */
     if (R_FAILED(svcCreateEvent(&g_relay.stop_write, &g_relay.stop_read))) {
-        s2_free_tmem_buffers();
         return false;
     }
     if (R_FAILED(svcCreateEvent(&g_relay.wake_write, &g_relay.wake_read))) {
@@ -1860,7 +1970,7 @@ static Result wait_sync_fence(void* tls, Handle quick_sess, Handle ev, const Poc
     }
 
     Result wrc = MAKERESULT(Module_Kernel, 117);
-    for (u32 slice = 0; slice < 40u; slice++) {
+    for (u32 slice = 0; slice < 20u; slice++) {
         wrc = svcWaitSynchronizationSingle(ev, 50000000ULL);
         if (R_SUCCEEDED(wrc) || wrc != 0xea01) break;
         if (!atomic_load(&g_running)) break;
@@ -2152,8 +2262,8 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         if (R_FAILED(wait_sync_fence(tls, quick_sess, capture_done_event, &cur_fence))) {
             slot_pending = false;
             fence_timeout_streak++;
-            if (fence_timeout_streak >= 3) {
-                poc_log("[STREAM] break: vi2 fence timeout streak=%d (~6s); reopening 0083+vi2", fence_timeout_streak);
+            if (fence_timeout_streak >= 2) {
+                poc_log("[STREAM] break: vi2 fence timeout streak=%d (~2s); reopening 0083+vi2", fence_timeout_streak);
                 break;
             }
             svcSleepThread(50000000ULL);
@@ -2243,9 +2353,11 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
 
         // Skip MJPEG encoding while hbl is pulling NV12 or H.264 is recent (< 120ms)
         if (hbl_pulling || h264_recent) {
+            discard_stale_slot = true;
             need_full_refresh = true;
             cur_slot  = next_slot;
             cur_fence = next_fence;
+            s2_flush_settings_if_due(false);
             continue;
         }
 
@@ -2300,13 +2412,22 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         cur_fence = next_fence;
 
         u16 num_dirty = 0u;
+        bool all_tiles_ok = true;
         size_t payload_len = 8u + tile_hdr_len; /* {num_tiles, hdr_len, sof_h_off, 0} + shared JPEG header */
-        for (u32 t = 0; t < S2_NUM_TILES; t++) {
-            if (pool.tile_len[t] > 0u) {
-                num_dirty++;
-                payload_len += sizeof(S2DeltaTileHdr) + pool.tile_len[t];
+        for (u32 tr = 0u; tr < S2_TILE_ROWS; tr++) {
+            bool row_active = (pool.row_h[tr] > 0u && pool.row_mcu_end[tr] > pool.row_mcu_start[tr]);
+            for (u32 tc = 0u; tc < S2_TILE_COLS; tc++) {
+                u32 t = tr * S2_TILE_COLS + tc;
+                if (pool.tile_len[t] > 0u) {
+                    num_dirty++;
+                    payload_len += sizeof(S2DeltaTileHdr) + pool.tile_len[t];
+                } else if (do_full && row_active) {
+                    all_tiles_ok = false;
+                }
             }
         }
+        bool packet_is_full = do_full && all_tiles_ok;
+        s2_flush_settings_if_due(false);
         if (num_dirty == 0u || tile_hdr_len == 0u) {
             /* Screen unchanged: poll TCP peer for immediate EOF/reset and advance keepalive counter */
             if (!sender_ptr->is_usb) {
@@ -2355,7 +2476,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             S2StreamPacketHeader hdr;
             hdr.magic        = S2_MAGIC;
             hdr.codec        = S2_CODEC_TILE_DELTA;
-            hdr.flags        = (u16)((do_full ? 1u : 0u) | home_bit | usb_bit | ((active_mbps & 0xFFu) << 8));
+            hdr.flags        = (u16)((packet_is_full ? 1u : 0u) | home_bit | usb_bit | ((active_mbps & 0xFFu) << 8));
             hdr.payload_len  = (u32)payload_len;
             hdr.width_height = (out_w << 16) | out_h;
             memcpy(dst, &hdr, sizeof(hdr));
@@ -2391,12 +2512,12 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         mutexUnlock(&sender_ptr->mtx);
 
         if (enqueued) {
-            if (do_full) {
+            if (packet_is_full) {
                 need_full_refresh = false;
                 frames_since_full = 0u;
             } else {
                 frames_since_full++;
-                if (overwrote_unsent) {
+                if (do_full || overwrote_unsent) {
                     need_full_refresh = true;
                 }
             }
@@ -2556,6 +2677,7 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
             poc_log("[STREAM] TCP transport=%s (saved=%uM active=%uM)",
                     sender.is_ethernet ? "Ethernet" : "Wi-Fi", saved_mbps, saved_mbps);
         }
+        s2_wifi_reset_stepdown();
         s2_set_bitrate_mbps_transient(saved_mbps);
     }
 
@@ -2616,7 +2738,7 @@ static void usb_audio_thread_main(void* arg) {
             continue;
         }
         S2AudioSession sess;
-        if (R_FAILED(s2_audio_session_open(&sess))) {
+        if (R_FAILED(s2_scoop_try_open(&sess))) {
             s2_sleep_ms(500u);
             continue;
         }
@@ -2639,7 +2761,7 @@ static void usb_audio_thread_main(void* arg) {
                 break;
             }
         }
-        s2_audio_session_close(&sess);
+        s2_scoop_close(&sess);
         poc_log("[USB-AUDIO] ScoopVideo closed");
     }
     free(pcm_buf);
@@ -2672,6 +2794,7 @@ static void usb_ctrl_thread_main(void* arg) {
     int  rx_err_streak = 0;
 
     while (atomic_load(&g_running)) {
+        s2_flush_settings_if_due(false);
         if (!atomic_load(&g_usb_enabled) || atomic_load(&g_usb_paused) || atomic_load(&g_tcp_viewer_active)) {
             rx_err_streak = 0;
             s2_usb_stop_session();
@@ -2777,9 +2900,8 @@ static void usb_ctrl_thread_main(void* arg) {
 
                     if (pkt.magic == S2_USB_CMD_START) {
                         u32 flags = pkt.arg ? pkt.arg : (S2_USB_FLAG_VIDEO | S2_USB_FLAG_AUDIO);
-                        atomic_store(&g_usb_want_video, (flags & S2_USB_FLAG_VIDEO) != 0u);
-                        atomic_store(&g_usb_want_audio, (flags & S2_USB_FLAG_AUDIO) != 0u);
-                        u32 new_gen = s2_usb_start_session();
+                        u32 new_gen = s2_usb_restart_session((flags & S2_USB_FLAG_VIDEO) != 0u,
+                                                             (flags & S2_USB_FLAG_AUDIO) != 0u);
                         poc_log("[USB] STRT flags=0x%x speed=%u gen=%u", flags, (u32)sp, new_gen);
                     } else if (pkt.magic == S2_USB_CMD_STOP) {
                         s2_usb_stop_session();
@@ -2787,14 +2909,15 @@ static void usb_ctrl_thread_main(void* arg) {
                     } else if (pkt.magic == S2_USB_CMD_RES) {
                         bool want_720 = (pkt.arg <= 720u);
                         atomic_store(&g_mjpeg_720p, want_720);
-                        s2_save_settings_ini();
+                        s2_mark_settings_dirty();
                         poc_log("[USB] set Home tiles res=%s", want_720 ? "720p" : "1080p");
                     } else if (pkt.magic == S2_USB_CMD_BRAT) {
                         u32 mbps = pkt.arg;
                         if (mbps < 2u)   mbps = 2u;
                         if (mbps > 100u) mbps = 100u;
+                        s2_wifi_reset_stepdown();
                         u32 gen = s2_set_bitrate_mbps(mbps);
-                        s2_save_settings_ini();
+                        s2_mark_settings_dirty();
                         poc_log("[USB] set H264 bitrate=%u Mbps (gen=%u)", mbps, gen);
                     }
                 }
@@ -2869,7 +2992,7 @@ static void audio_thread_main(void* arg) {
             setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
 
             S2AudioSession sess;
-            Result arc = s2_audio_session_open(&sess);
+            Result arc = s2_scoop_try_open(&sess);
             if (R_FAILED(arc)) {
                 poc_log("[AUDIO] ScoopVideo open failed rc=0x%x", arc);
                 mutexLock(&g_srv_fd_mtx);
@@ -2911,7 +3034,7 @@ static void audio_thread_main(void* arg) {
                 }
             }
 
-            s2_audio_session_close(&sess);
+            s2_scoop_close(&sess);
             mutexLock(&g_srv_fd_mtx);
             g_audio_cli_fd = -1;
             close(cli);
@@ -2945,7 +3068,7 @@ static void run_stream_server(void) {
         .udp_tx_buf_size     = 0x2400,
         .udp_rx_buf_size     = 0xA500,
         .sb_efficiency       = 2,
-        .num_bsd_sessions    = 6,
+        .num_bsd_sessions    = 4,
         .bsd_service_type    = BsdServiceType_Auto,
     };
 
@@ -2963,8 +3086,7 @@ static void run_stream_server(void) {
     }
 
     mutexLock(&g_nifm_mtx);
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_Admin)) ||
-        R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
         u32 ip = 0;
         NifmInternetConnectionType conn_type = NifmInternetConnectionType_WiFi;
         u32 wifi_str = 0;
@@ -3089,13 +3211,8 @@ int main(void) {
     condvarInit(&g_nv12_cv);
     condvarInit(&g_nv12_read_done_cv);
 
-    bool fs_inited  = R_SUCCEEDED(fsInitialize());
-    bool sd_mounted = fs_inited && R_SUCCEEDED(fsdevMountSdmc());
-    if (sd_mounted) {
-        mkdir("sdmc:/kaihen", 0777);
-        s2_load_settings_ini();
-    }
-
+    /* Signal ready_event BEFORE any blocking FS/INI/TMEM work so bootstrap/PluginLauncher
+     * publishes "OunceDVR" in <5ms with zero risk of ReadyNs (5s) timeout. */
     bool relay_ok = s2_relay_start(control_sess);
     svcSignalEvent(ready);
 
@@ -3108,16 +3225,21 @@ int main(void) {
         s2_sleep_ms(12000u);
     }
 
-    if (!fs_inited && atomic_load(&g_running)) {
+    bool fs_inited  = false;
+    bool sd_mounted = false;
+    if (atomic_load(&g_running)) {
         fs_inited = R_SUCCEEDED(fsInitialize());
     }
-    if (!sd_mounted && fs_inited && atomic_load(&g_running)) {
+    if (fs_inited && atomic_load(&g_running)) {
         sd_mounted = R_SUCCEEDED(fsdevMountSdmc());
         if (sd_mounted) {
             mkdir("sdmc:/kaihen", 0777);
+            mkdir("sdmc:/OunceDVR", 0777);
+            mkdir("sdmc:/OunceDVR/logs", 0777);
             s2_load_settings_ini();
         }
     }
+    atomic_store(&g_settings_loaded, true);
     if (sd_mounted && atomic_load(&g_running)) {
         FILE* f = fopen(S2_LOG_PATH, "w");
         if (f) {
@@ -3135,7 +3257,10 @@ int main(void) {
     }
 
     s2_relay_stop();
-    if (sd_mounted) fsdevUnmountAll();
+    if (sd_mounted) {
+        s2_flush_settings_if_due(true);
+        fsdevUnmountAll();
+    }
     if (fs_inited)  fsExit();
     pluginRuntimeExit();
     return 0;

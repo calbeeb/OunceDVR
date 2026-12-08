@@ -11,7 +11,7 @@ This README is human-written, but the code & research behind this project is sig
 ## Features
 
 * Streams H.264 video and stereo audio to a connected client in games
-  * 1920x1080 capture at up to 120fps with bitrates between 6Mbps and 100Mbps (upper limits only recommended for USB/ethernet connections)
+  * 1920x1080 capture at up to 120fps with bitrates between 4Mbps and 100Mbps (upper limits only recommended for USB/ethernet connections)
   * 48kHz & 16-bit audio with volume controls
 * Tiled MJPEG video capture on the HOME menu
   * The screen is divided into tiles that are sent to the client. Tiles are only sent to the client when they change, so bandwidth usage is at most ~50Mbps rather than 200Mbps
@@ -71,7 +71,7 @@ Move your mouse in the window to show quick acess buttons for settings, or open 
 
 ## Building
 
-Switch 2 files: Ensure [devkitPro](https://devkitpro.org/) and [libounce](https://github.com/ouncebrew/ounce-devkit) are installed correctly. Run `make` in the root of the repository. Built files will be in `dist/sdcard/`.
+Switch 2 files: Ensure [devkitPro](https://devkitpro.org/) and [libounce](https://github.com/ouncebrew/ounce-devkit) are installed correctly. Clone with submodules (`git clone --recurse-submodules https://github.com/calbeeb/OunceDVR.git`, or run `git submodule update --init --recursive` in an existing clone), then run `make` in the root of the repository. Built files will be in `dist/sdcard/`.
 Client: Ensure you have a shared ffmpeg build installed, then run the following inside `client/`
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFFMPEG_ROOT=/c/path/to/ffmpeg-shared

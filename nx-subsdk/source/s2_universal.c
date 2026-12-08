@@ -52,6 +52,32 @@ extern u32 nnOeGetCurrentFocusState(void)
 #define S2_RELAY_CMD_WAIT_SLOT     6u
 #define S2_RELAY_CMD_RELEASE_TMEM  7u
 #define S2_RELAY_CMD_GET_CONFIG    8u
+#define S2_WAIT_SLOT_FLAG_LIVE_CFG 0x80000000u
+#define S2_NV12_STRIDE_CFG_DIRTY   0x80000000u
+
+static inline u32 sw1_calc_vbv_bits(u32 bitrate_bps) {
+    u32 vbv = bitrate_bps / 6u;
+    if (vbv < 333333u)  vbv = 333333u;
+    if (vbv > 8000000u) vbv = 8000000u;
+    return vbv;
+}
+
+static u32 enc_set_dynamic_bitrate_7f(void* tls, Handle enc_svc, u32 bitrate_bps, bool force_idr) {
+    if (enc_svc == INVALID_HANDLE || bitrate_bps == 0u) return 1u;
+    PocEncoderDynamicConfig dyn;
+    memset(&dyn, 0, sizeof(dyn));
+    /* Verified via 0081:0xbf630 + 0081:0xb56e0:
+     * - dyn.bitrate (+0x18, param_2[6]): target bitrate in bps
+     * - dyn.force_idr (+0x1c, param_2[7] bit0): Force IDR on user change (+0x1d..+0x1f == 0)
+     * - dyn.max_frame_bytes (+0x24, param_2[9]): VirtualBufferSize in bits (clamped [333333..8000000]) */
+    dyn.bitrate         = bitrate_bps;
+    dyn.force_idr       = force_idr ? 1u : 0u;
+    dyn.max_frame_bytes = sw1_calc_vbv_bits(bitrate_bps);
+    poc_pack_enc_dynamic_cfg(tls, &dyn);
+    Result drc = svcSendSyncRequest(enc_svc);
+    if (R_FAILED(drc)) return (u32)drc;
+    return poc_parse_result(tls);
+}
 
 #define S2_ENC_RESULT_BUSY         0x001CEE6Fu
 #define S2_CAP_W                   1920u
@@ -248,6 +274,17 @@ static void write_sd_log(const char* msg) {
 
     char path[0x301];
     memset(path, 0, sizeof(path));
+    /* Ensure /OunceDVR and /OunceDVR/logs exist on fresh SD cards (ignore PathAlreadyExists) */
+    memcpy(path, "/OunceDVR", 9);
+    (void)serviceDispatch(&sd, 2 /* CreateDirectory */,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { path, sizeof(path) } },
+    );
+    memcpy(path, "/OunceDVR/logs", 14);
+    (void)serviceDispatch(&sd, 2 /* CreateDirectory */,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { path, sizeof(path) } },
+    );
     memcpy(path, "/OunceDVR/logs/nx-h264.log", 26);
     size_t len = strlen(msg);
 
@@ -1379,17 +1416,23 @@ static void resolve_compat_codec_singleton_once(u64 rx_base, u64 rx_size) {
 #define S2_ENC_RESULT_OUT_TOO_SMALL 0x000FA86Fu /* VIDENC_RESULT_OUTPUT_TOO_SMALL = MAKERESULT(111, 2004) */
 
 static bool drain_and_relay_h264(void* tls, Handle enc_svc, u8* out_buf, size_t* enc_out_cap_io,
-                                 u32* stat_too_small, bool* out_fatal) {
+                                 u32* stat_too_small, u64* last_active_tick_io, u64 suspend_gap_ticks,
+                                 bool* out_suspended, bool* out_fatal) {
     *out_fatal = false;
     bool drained_any = false;
-    const u64 suspend_gap_ticks = (sw1_get_tick_freq() * 3ULL) / 5ULL; /* 600 ms (avoids false blackout on heavy shader load) */
     for (int p = 0; p < 8; p++) {
         if (!is_app_in_focus()) {
             *out_fatal = true;
             break;
         }
-        size_t cur_cap = *enc_out_cap_io;
         u64 t_before_7e = sw1_get_tick();
+        if (last_active_tick_io && suspend_gap_ticks != 0ULL &&
+            (t_before_7e < *last_active_tick_io || (t_before_7e - *last_active_tick_io) >= suspend_gap_ticks)) {
+            if (out_suspended) *out_suspended = true;
+            *out_fatal = true;
+            break;
+        }
+        size_t cur_cap = *enc_out_cap_io;
         PocEncoderOutputMeta ometa = {0};
         poc_pack_enc_read_output(tls, out_buf, cur_cap);
         Result grc = svcSendSyncRequest(enc_svc);
@@ -1430,7 +1473,13 @@ static bool drain_and_relay_h264(void* tls, Handle enc_svc, u8* out_buf, size_t*
         }
 
         u64 t_after_7e = sw1_get_tick();
-        if (!is_app_in_focus() || (t_after_7e - t_before_7e) >= suspend_gap_ticks) {
+        if (!is_app_in_focus()) {
+            *out_fatal = true;
+            break;
+        }
+        if (last_active_tick_io && suspend_gap_ticks != 0ULL &&
+            (t_after_7e < *last_active_tick_io || (t_after_7e - *last_active_tick_io) >= suspend_gap_ticks)) {
+            if (out_suspended) *out_suspended = true;
             *out_fatal = true;
             break;
         }
@@ -1456,6 +1505,9 @@ static bool drain_and_relay_h264(void* tls, Handle enc_svc, u8* out_buf, size_t*
             *out_fatal = true;
             break;
         }
+        if (last_active_tick_io) {
+            *last_active_tick_io = sw1_get_tick();
+        }
         /* 0081:0xbf080 reports exact remaining queued packets at tls+0x14; skip redundant EAGAIN IPC when 0. */
         if (ometa.remaining_count == 0ULL)
             break;
@@ -1469,6 +1521,7 @@ typedef enum {
     SW1_SESS_ERR          = 0,
     SW1_SESS_CLEAN        = 1,
     SW1_SESS_RES_MISMATCH = 2,
+    SW1_SESS_SUSPENDED    = 3,
 } Sw1SessionExit;
 
 static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* handle_src) {
@@ -1478,6 +1531,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
     const char* fail_stage = "OK";
     bool clean_disconnect = false;
     bool res_mismatch = false;
+    bool suspended = false;
 
     Handle enc_creator = INVALID_HANDLE, enc_svc = INVALID_HANDLE, enc_ev = INVALID_HANDLE;
     Handle tmem_work = INVALID_HANDLE, tmem_pool1 = INVALID_HANDLE;
@@ -1637,7 +1691,8 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
     ecfg.hw_preset_level = 4u;                         /* UltraFast (Nintendo lrp 1080p60; 1 ref frame) */
     ecfg.idr_interval    = 60;                         /* GOP = 60 */
     ecfg.low_buffer      = 1u;
-    ecfg.max_bitrate     = (int32_t)(active_bitrate / 6u); /* VBV = bitrate / 6 */
+    /* 0081:0xbcdd0 param_2[0xe] (+0x38) = VirtualBufferSize in bits; cap <= 8 Mbits (1 MB) */
+    ecfg.max_bitrate     = (int32_t)sw1_calc_vbv_bits(active_bitrate);
     poc_pack_enc_configure(tls, kMimeAvc, 10u, &ecfg);
     rc = svcSendSyncRequest(enc_svc);
     ipc_res = R_SUCCEEDED(rc) ? poc_parse_result(tls) : 1u;
@@ -1692,9 +1747,13 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
     u32 slot_idx = 0u;
     u32 busy_streak = 0u;
     u64 tick_hz = sw1_get_tick_freq();
+    u64 suspend_gap_ticks = (tick_hz * 3ULL) / 4ULL; /* 750 ms (HOME/X->Close suspend guard) */
     u64 session_start_tick = sw1_get_tick();
+    u64 last_active_tick = session_start_tick;
+    bool use_live_cfg = true;
     u32 cur_enc_bitrate = active_bitrate;
     bool bitrate_scaled_high_fps = false;
+    u64 last_measured_fps = 60ULL;
     u32 fps_win_frames = 0u;
     u64 fps_win_start_tick = session_start_tick;
 
@@ -1724,23 +1783,42 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
      * compat layer's gsv1_user, we must NEVER call 0xda on it; pre-drain + slot_idx++ across the
      * 3-slot NV12 ring keeps in-flight input slots protected. */
     while (is_app_in_focus()) {
+        {
+            u64 now_tick = sw1_get_tick();
+            if (now_tick < last_active_tick || (now_tick - last_active_tick) >= suspend_gap_ticks) {
+                suspended = true;
+                fail_stage = "SUSPENDED";
+                break;
+            }
+            last_active_tick = now_tick;
+        }
+
         /* Drain completed H.264 packets BEFORE WAIT_SLOT so NVENC frees input slots first */
         bool pre_wait_fatal = false;
-        drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small, &pre_wait_fatal);
+        drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small,
+                             &last_active_tick, suspend_gap_ticks, &suspended, &pre_wait_fatal);
         if (pre_wait_fatal) {
-            fail_stage = is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST";
-            if (!is_app_in_focus()) clean_disconnect = true;
+            fail_stage = suspended ? "SUSPENDED" : (is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST");
+            if (!suspended && !is_app_in_focus()) clean_disconnect = true;
             break;
         }
 
         u32 enc_slot = slot_idx % tmem_info.num_slots;
         S2PullNv12Reply reply = {0};
         u64 t_wait0 = sw1_get_tick();
-        Result prc = relay_wait_slot(last_seq, enc_slot, &reply);
+        u32 req_slot = use_live_cfg ? (enc_slot | S2_WAIT_SLOT_FLAG_LIVE_CFG) : enc_slot;
+        Result prc = relay_wait_slot(last_seq, req_slot, &reply);
+        if (use_live_cfg && prc == MAKERESULT(Module_Libnx, LibnxError_BadInput)) {
+            use_live_cfg = false;
+            prc = relay_wait_slot(last_seq, enc_slot, &reply);
+        }
         u64 t_wait1 = sw1_get_tick();
         if (R_FAILED(prc)) {
             rc = prc;
-            if (prc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized)) {
+            if (t_wait1 < last_active_tick || (t_wait1 - last_active_tick) >= suspend_gap_ticks) {
+                suspended = true;
+                fail_stage = "SUSPENDED";
+            } else if (prc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized)) {
                 fail_stage = "VIEWER_DISC";
                 clean_disconnect = true;
             } else {
@@ -1753,6 +1831,36 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
             clean_disconnect = true;
             break;
         }
+        if (t_wait1 < last_active_tick || (t_wait1 - last_active_tick) >= suspend_gap_ticks) {
+            suspended = true;
+            fail_stage = "SUSPENDED";
+            break;
+        }
+        last_active_tick = t_wait1;
+
+        /* CRITICAL: Handle live bitrate update BEFORE checking reply.bytes == 0u (avoids static-screen spin) */
+        bool cfg_dirty = (reply.stride & S2_NV12_STRIDE_CFG_DIRTY) != 0u;
+        reply.stride &= ~S2_NV12_STRIDE_CFG_DIRTY;
+        if (cfg_dirty) {
+            S2RelayConfigOut cfg;
+            if (R_SUCCEEDED(relay_get_config(&cfg)) &&
+                cfg.bitrate_bps >= 2000000u && cfg.bitrate_bps <= 100000000u) {
+                active_bitrate = cfg.bitrate_bps;
+                u32 desired_bitrate = active_bitrate;
+                if (bitrate_scaled_high_fps && last_measured_fps > 70ULL) {
+                    u64 scaled = ((u64)active_bitrate * 60ULL) / last_measured_fps;
+                    if (scaled < 2000000ULL) scaled = 2000000ULL;
+                    if (scaled > (u64)active_bitrate) scaled = (u64)active_bitrate;
+                    desired_bitrate = (u32)scaled;
+                }
+                if (desired_bitrate != cur_enc_bitrate) {
+                    if (enc_set_dynamic_bitrate_7f(tls, enc_svc, desired_bitrate, true) == 0u) {
+                        cur_enc_bitrate = desired_bitrate;
+                    }
+                }
+            }
+        }
+
         if (reply.bytes != 0u && (reply.width != S2_CAP_W || reply.height != S2_CAP_H)) {
             fail_stage = "RES_MISMATCH";
             res_mismatch = true;
@@ -1760,10 +1868,11 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
         }
         if (reply.bytes == 0u) {
             bool idle_fatal = false;
-            drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small, &idle_fatal);
+            drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small,
+                                 &last_active_tick, suspend_gap_ticks, &suspended, &idle_fatal);
             if (idle_fatal) {
-                fail_stage = is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST";
-                if (!is_app_in_focus()) clean_disconnect = true;
+                fail_stage = suspended ? "SUSPENDED" : (is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST");
+                if (!suspended && !is_app_in_focus()) clean_disconnect = true;
                 break;
             }
             svcSleepThread(5000000ULL);
@@ -1775,10 +1884,11 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
 
         /* Pre-drain 0x7e before submit */
         bool pre_fatal = false;
-        drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small, &pre_fatal);
+        drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small,
+                             &last_active_tick, suspend_gap_ticks, &suspended, &pre_fatal);
         if (pre_fatal) {
-            fail_stage = is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST";
-            if (!is_app_in_focus()) clean_disconnect = true;
+            fail_stage = suspended ? "SUSPENDED" : (is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST");
+            if (!suspended && !is_app_in_focus()) clean_disconnect = true;
             break;
         }
 
@@ -1810,10 +1920,11 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
             if (sres == S2_ENC_RESULT_BUSY) {
                 stat_busy++;
                 bool drain_fatal = false;
-                bool got = drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small, &drain_fatal);
+                bool got = drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small,
+                                                &last_active_tick, suspend_gap_ticks, &suspended, &drain_fatal);
                 if (drain_fatal) {
-                    fail_stage = is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST";
-                    if (!is_app_in_focus()) clean_disconnect = true;
+                    fail_stage = suspended ? "SUSPENDED" : (is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST");
+                    if (!suspended && !is_app_in_focus()) clean_disconnect = true;
                     fatal_enc = true;
                     break;
                 }
@@ -1834,6 +1945,15 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
             break;
         }
         if (fatal_enc) break;
+        {
+            u64 now_tick = sw1_get_tick();
+            if (now_tick < last_active_tick || (now_tick - last_active_tick) >= suspend_gap_ticks) {
+                suspended = true;
+                fail_stage = "SUSPENDED";
+                break;
+            }
+            last_active_tick = now_tick;
+        }
         if (!submitted) {
             if (!is_app_in_focus()) {
                 fail_stage = "FOCUS_LOST";
@@ -1859,6 +1979,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
             u64 win_ns = sw1_ticks_to_ns(win_end_tick - fps_win_start_tick, tick_hz);
             if (win_ns > 0ULL) {
                 u64 measured_fps = ((u64)fps_win_frames * 1000000000ULL + (win_ns / 2ULL)) / win_ns;
+                last_measured_fps = measured_fps;
                 u32 desired_bitrate = cur_enc_bitrate;
                 if (measured_fps > 70ULL) {
                     u64 scaled = ((u64)active_bitrate * 60ULL) / measured_fps;
@@ -1875,12 +1996,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
                            : (cur_enc_bitrate - desired_bitrate);
                 if (desired_bitrate != cur_enc_bitrate &&
                     (desired_bitrate == active_bitrate || diff >= (cur_enc_bitrate / 20u))) {
-                    PocEncoderDynamicConfig dyn;
-                    memset(&dyn, 0, sizeof(dyn));
-                    dyn.bitrate = desired_bitrate;
-                    poc_pack_enc_dynamic_cfg(tls, &dyn);
-                    Result drc = svcSendSyncRequest(enc_svc);
-                    if (R_SUCCEEDED(drc) && poc_parse_result(tls) == 0u) {
+                    if (enc_set_dynamic_bitrate_7f(tls, enc_svc, desired_bitrate, false) == 0u) {
                         cur_enc_bitrate = desired_bitrate;
                     }
                 }
@@ -1891,14 +2007,16 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
 
         /* Drain ready H.264 packets and relay to 003a (:9091) */
         bool drain_fatal = false;
-        drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small, &drain_fatal);
+        drain_and_relay_h264(tls, enc_svc, out_buf, &enc_out_cap, &stat_too_small,
+                             &last_active_tick, suspend_gap_ticks, &suspended, &drain_fatal);
         if (drain_fatal) {
-            fail_stage = is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST";
-            if (!is_app_in_focus()) clean_disconnect = true;
+            fail_stage = suspended ? "SUSPENDED" : (is_app_in_focus() ? "RELAY_END" : "FOCUS_LOST");
+            if (!suspended && !is_app_in_focus()) clean_disconnect = true;
             break;
         }
 
         u64 t_enc1 = sw1_get_tick();
+        last_active_tick = t_enc1;
         u64 wait_us = ((t_wait1 - t_wait0) * 1000000ULL) / tick_hz;
         u64 enc_us  = ((t_enc1  - t_enc0)  * 1000000ULL) / tick_hz;
         wait_us_sum += wait_us;
@@ -2012,6 +2130,7 @@ cleanup:
         write_sd_log(msg);
     }
 
+    if (suspended) return SW1_SESS_SUSPENDED;
     if (res_mismatch) return SW1_SESS_RES_MISMATCH;
     return clean_disconnect ? SW1_SESS_CLEAN : SW1_SESS_ERR;
 }
@@ -2166,7 +2285,12 @@ static void bg_thread_main(void* arg) {
         }
 
         Sw1SessionExit exit_kind = stream_sw1_h264_session(cached_gsv1, cached_src);
-        if (exit_kind == SW1_SESS_RES_MISMATCH) {
+        if (exit_kind == SW1_SESS_SUSPENDED) {
+            /* Post-suspend settle (200 ms) so HOME / X->Close unfreeze never re-acquires TMEM or flashes */
+            for (int i = 0; i < 20 && is_app_in_focus(); i++) {
+                svcSleepThread(10000000ULL);
+            }
+        } else if (exit_kind == SW1_SESS_RES_MISMATCH) {
             /* 720p/res mismatch: sleep 1s with TMEM released so 003a falls back to MJPEG cleanly */
             for (int i = 0; i < 10 && is_app_in_focus(); i++) {
                 svcSleepThread(100000000ULL);

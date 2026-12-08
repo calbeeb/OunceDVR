@@ -200,7 +200,7 @@ static Result s2_usb_dev_open(S2UsbDevice* dev) {
         .bMaxPacketSize0    = 0x40,
         .idVendor           = S2_USB_VID,
         .idProduct          = S2_USB_PID,
-        .bcdDevice          = 0x0101,
+        .bcdDevice          = 0x0102,
         .iManufacturer      = i_manuf,
         .iProduct           = i_prod,
         .iSerialNumber      = i_serial,
@@ -367,6 +367,34 @@ static inline void s2_usb_stop_session_if_gen(u32 expected_gen) {
     unsigned int expected = (unsigned int)((expected_gen << 1) | 1u);
     unsigned int desired  = (unsigned int)(expected_gen << 1);
     atomic_compare_exchange_strong(&g_usb_session_state, &expected, desired);
+}
+
+/* Quiesce any in-flight EP1_IN URB under g_usb_tx_mtx before starting a new USB session gen,
+ * preventing a stale prior-gen packet from completing into the PC viewer's first read after STRT. */
+static u32 s2_usb_restart_session(bool want_video, bool want_audio) {
+    s2_usb_stop_session();
+    mutexLock(&g_usb_tx_mtx);
+    if (g_usb_dev.active && g_usb_dev.ep_in.initialized) {
+        if (R_SUCCEEDED(eventWait(&g_usb_dev.ep_in.completion_event, 0))) {
+            UsbDsReportData drep;
+            memset(&drep, 0, sizeof(drep));
+            (void)s2_usb_ep_get_report(&g_usb_dev.ep_in, &drep);
+            eventClear(&g_usb_dev.ep_in.completion_event);
+        }
+    }
+    atomic_store(&g_usb_want_video, want_video);
+    atomic_store(&g_usb_want_audio, want_audio);
+    u32 new_gen = s2_usb_start_session();
+    mutexUnlock(&g_usb_tx_mtx);
+    return new_gen;
+}
+
+static void s2_usb_cancel_ep_out_safe(void) {
+    mutexLock(&g_usb_tx_mtx);
+    if (g_usb_dev.active && g_usb_dev.ep_out.initialized) {
+        (void)s2_usb_ep_cancel(&g_usb_dev.ep_out);
+    }
+    mutexUnlock(&g_usb_tx_mtx);
 }
 
 /* Thread-safe, zero-copy page-aligned Bulk IN packet send (shared by S2ST video + SW2A audio).

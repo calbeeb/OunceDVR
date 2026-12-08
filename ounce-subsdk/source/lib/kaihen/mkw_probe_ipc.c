@@ -344,7 +344,14 @@ static Result tipc_enc_configure_75(Handle enc, u32 width, u32 height, u32 fps,
     u32 gop_val     = gop;
     u32 ref_frames  = 0u;
     u8  low_buf     = is_hd_plus ? 1u : 0u;
-    u32 vbv         = is_hd_plus ? (bitrate_bps / 6u) : 0u;
+    /* 0081:0xbcdd0 param_2[0xe] (+0x38) = VirtualBufferSize in bits; cap <= 8 Mbits (1 MB)
+     * so 50-100 Mbps IDRs stay strictly below OutStageCap (0x17C000 / req_out_size 0x17BB00). */
+    u32 vbv         = 0u;
+    if (is_hd_plus) {
+        vbv = bitrate_bps / 6u;
+        if (vbv < 333333u)  vbv = 333333u;
+        if (vbv > 8000000u) vbv = 8000000u;
+    }
     (void)fps;
 
     memcpy(tls8 + 20, &w_val,       4);
@@ -518,6 +525,20 @@ uint32_t mkwWriteSdLog(const char* path, const void* data, size_t size) {
     size_t plen = strlen(path);
     if (plen >= sizeof(fs_path)) plen = sizeof(fs_path) - 1;
     memcpy(fs_path, path, plen);
+
+    /* Ensure parent directories (e.g. /OunceDVR and /OunceDVR/logs) exist on fresh SD cards */
+    char dir_path[0x301];
+    memset(dir_path, 0, sizeof(dir_path));
+    for (size_t i = 1; i < plen; i++) {
+        if (fs_path[i] == '/' && fs_path[i - 1] != '/') {
+            memcpy(dir_path, fs_path, i);
+            dir_path[i] = '\0';
+            (void)serviceDispatch(&sd_fs, 2 /* CreateDirectory */,
+                .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+                .buffers = {{dir_path, sizeof(dir_path)}},
+            );
+        }
+    }
 
     (void)serviceDispatch(&sd_fs, 1,
         .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},

@@ -40,7 +40,7 @@ Make sure you are successfully able to boot into kaiHEN before attempting instal
 1. Download `switch2.zip` and extract its contents
 2. Backup `sdmc:/kaihen/` as some files are replaced (see below).
 3. Copy the contents of the `switch2.zip` to the root of your Switch 2's SD card
-4. Delete `sdmc:/kaihen/plugin-packages/OunceDVR-module.nsp` if it exists
+4. Delete `sdmc:/kaihen/plugin-packages/OunceDVR.nsp` if it exists
 5. Reboot & reload kaiHEN
 
 Until some features are added to kaiHEN, some files are replaced with patched versions. These versions will be kept as up-to-date as possible
@@ -56,7 +56,6 @@ Download `stream_client-<PLATFORM>.zip` from the latest release according to the
 ### Switch 2 Usage
  
 With the correct files on the SD card, the stream should be available as soon as you have run your exploit again.
-USB streaming requires enabling from the config .nro first
 
 ### Client Usage
 
@@ -71,10 +70,11 @@ Move your mouse in the window to show quick acess buttons for settings, or open 
 
 ## Building
 
-Switch 2 files: Ensure [devkitPro](https://devkitpro.org/) and [libounce](https://github.com/ouncebrew/ounce-devkit) are installed correctly. Clone with submodules (`git clone --recurse-submodules https://github.com/calbeeb/OunceDVR.git`, or run `git submodule update --init --recursive` in an existing clone), then run `make` in the root of the repository. Built files will be in `dist/sdcard/`.
-Client: Ensure you have a shared ffmpeg build installed, then run the following inside `client/`
+Switch 2: Ensure [devkitPro](https://devkitpro.org/) and [libounce](https://github.com/ouncebrew/ounce-devkit) are installed correctly. Clone with submodules (`git clone --recurse-submodules https://github.com/calbeeb/OunceDVR.git`, or run `git submodule update --init --recursive` in an existing clone), then run `make` in the root of the repository. Built files will be in `dist/sdcard/`.
+
+Client: Ensure you have a shared ffmpeg build installed, then run the following inside `client/`. When building on Windows, also pass `-DFFMPEG_ROOT=/c/path/to/ffmpeg-shared` in the first command, replacing it with the equivalent path for your machine.
 ```
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFFMPEG_ROOT=/c/path/to/ffmpeg-shared
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 

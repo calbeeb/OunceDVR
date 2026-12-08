@@ -136,7 +136,7 @@ jobs:
             -d "$APP/Contents/libs" \
             -p "@executable_path/../libs"
           if [ -d "$APP/Contents/MacOS/licenses" ]; then
-            cp -R "$APP/Contents/MacOS/licenses" client/build/dist/licenses
+            mv "$APP/Contents/MacOS/licenses" client/build/dist/licenses
           fi
           codesign --force --deep --sign - "$APP"
 

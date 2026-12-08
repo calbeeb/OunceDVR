@@ -41,6 +41,7 @@ Make sure you are successfully able to boot into kaiHEN before attempting instal
 2. Backup `sdmc:/kaihen/` as some files are replaced (see below).
 3. Copy the contents of the `switch2.zip` to the root of your Switch 2's SD card
 4. Delete `sdmc:/kaihen/plugin-packages/OunceDVR-module.nsp` if it exists
+5. Reboot & reload kaiHEN
 
 Until some features are added to kaiHEN, some files are replaced with patched versions. These versions will be kept as up-to-date as possible
 * `/kaihen/bin/game/main` is replaced.
@@ -86,4 +87,4 @@ To-do
 ## License
 
 * `stream-module/` and `client/` are licensed under the **MIT License** (see [LICENSE](LICENSE)).
-* `stream-hook/` (`subsdk9`) is built on [exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) and is licensed under the **GNU General Public License v2.0** (see [ounce-subsdk/LICENSE](ounce-subsdk/LICENSE)).
+* `ounce-subsdk/` is built on [exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) and is licensed under the **GNU General Public License v2.0** (see [ounce-subsdk/LICENSE](ounce-subsdk/LICENSE)).

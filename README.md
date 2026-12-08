@@ -1,5 +1,5 @@
 # OunceDVR
-
+A collaborative project with rushinz ([gitlab](https://gitlab.com/rushinz), [github](https://github.com/rushinzz))
 ## About
 
 A screen & audio capture program designed to provide near feature-parity with a dedicated capture card wirelessly, with no extra hardware required.
@@ -35,7 +35,7 @@ This README is human-written, but the code & research behind this project is sig
 ## Installation
 
 ### Switch 2 Installation
-Make sure you are successfully able to boot into kaiHEN before attempting installation. Requires modified kaiHEN installation, provided in releases.
+Make sure you are successfully able to boot into kaiHEN before attempting installation. Requires a prior installation of kaiHEN 20261201.1, modified files provided in releases.
 
 1. Download `switch2.zip` and extract its contents
 2. Backup `sdmc:/kaihen/` as some files are replaced (see below).
@@ -44,10 +44,8 @@ Make sure you are successfully able to boot into kaiHEN before attempting instal
 5. Reboot & reload kaiHEN
 
 Until some features are added to kaiHEN, some files are replaced with patched versions. These versions will be kept as up-to-date as possible
-* `/kaihen/bin/game/main` is replaced.
-    * This is from an [ounce-hbloader](https://github.com/calbeeb/ounce-hbloader-dvr) fork used to enable H.264 streaming of homebrew applications. This feature will not be integrated into future ounce-hbloader updates, so the fork will be updated in line with the upstream branch.
-* `/kaihen/bin/hen/main` is replaced.
-    * This is from a [kaiHEN fork](https://github.com/calbeeb/kaihen-dvr) used to enable global loading of subsdks. The feature may be integrated into future kaiHEN releases, at which point the readme & latest release will be updated.  
+  * [ounce-hbloader](https://github.com/calbeeb/ounce-hbloader-dvr) fork used to enable H.264 streaming of homebrew applications. This feature will not be integrated into future ounce-hbloader updates, so the fork will be updated in line with the upstream branch.
+  * [kaiHEN fork](https://github.com/calbeeb/kaihen-dvr) used to enable global loading of subsdks. The feature may be integrated into future kaiHEN releases, at which point the readme & latest release will be updated.  
 
 ### Client Installation
 
@@ -72,19 +70,34 @@ Move your mouse in the window to show quick acess buttons for settings, or open 
 * Idle USB-C: setting to off allows other apps to make use of the USB-C port when no stream client is connected 
 
 ## Building
-To-do
+
+Switch 2 files: Ensure [devkitPro](https://devkitpro.org/) and [libounce](https://github.com/ouncebrew/ounce-devkit) are installed correctly. Run `make` in the root of the repository. Built files will be in `dist/sdcard/`.
+Client: Ensure you have a shared ffmpeg build installed, then run the following inside `client/`
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFFMPEG_ROOT=/c/path/to/ffmpeg-shared
+cmake --build build
+```
 
 ## Credits
 
+Massive thanks to rushinz ([gitlab](https://gitlab.com/rushinz), [github](https://github.com/rushinzz)) for his work on improving the capture method, client, and hbloader/kaihen patches.
+
 * **[exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce)** (ouncebrew, GPLv2 License) - Switch 2 `subsdk9` hooking framework used by `ounce-subsdk/`, forked from **[exlaunch](https://github.com/shadowninja108/exlaunch)** (shadowninja108) and incorporating **oss-rtld** (Thog, ISC License).
-* **[kaiHEN](https://github.com/ouncebrew/kaihen)** (kaiHEN contributors, ISC License) - Switch 2 homebrew & background plugin runtime (`libkaihen_plugin` / `libkaihen`).
+* **[kaiHEN](https://github.com/ouncebrew/kaihen)** (kaiHEN contributors, GPLv2 License; `libkaihen` under ISC License) - Switch 2 homebrew & background plugin runtime (`libkaihen_plugin` / `libkaihen`) and Switch 1 subsdk loader template (`nx-subsdk/`).
+* **[ounce-hbloader](https://github.com/ouncebrew/ounce-hbloader)** (ouncebrew & **[nx-hbloader](https://github.com/switchbrew/nx-hbloader)** Authors, ISC License) - Switch 2 homebrew loader forked in `hbloader-patched/`.
 * **[libounce](https://github.com/ouncebrew/ounce-devkit)** (libounce contributors & libnx Authors, ISC License) - Switch 2 system service and kernel bindings (`libounce_core`).
 * **[devkitPro](https://devkitpro.org/)** - `devkitA64` toolchain and `elf2nso` / `switch-tools`.
+* **[SDL2](https://www.libsdl.org/)** (zlib License) - Cross-platform windowing, rendering, audio playback, and UI for `client/`.
+* **[FFmpeg](https://ffmpeg.org/)** (`libavcodec`, `libavutil`, `libswscale`; LGPLv2.1+ / GPL depending on build configuration) - H.264 & MJPEG video decoding and scaling in `client/`, with prebuilt Windows binaries from **[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)**.
+* **[libusb](https://libusb.info/)** (`libusb-1.0`, LGPLv2.1 License) - Optional USB-C capture transport in `client/`.
 * **[ns2jb](https://gitlab.com/kurumuz/ns2jb)** (kurumuz) - Userland entrypoint used during testing.
 * **[seedsow-semi-untethered](https://gitlab.com/rushinz/seedsow-semi-untethered)** (rushinz) - Userland entrypoint used during testing.
 * **[SwitchBrew](https://switchbrew.org/)** - Horizon OS service documentation.
 
 ## License
 
-* `stream-module/` and `client/` are licensed under the **MIT License** (see [LICENSE](LICENSE)).
+* `stream-module/`, `stream-conf/`, and `client/` source code are licensed under the **MIT License** (see [LICENSE](LICENSE)). Prebuilt client releases bundle SDL2, FFmpeg, and libusb under their respective licenses.
 * `ounce-subsdk/` is built on [exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce) and is licensed under the **GNU General Public License v2.0** (see [ounce-subsdk/LICENSE](ounce-subsdk/LICENSE)).
+* `nx-subsdk/` incorporates `crt0.s` and `attach.ld` from `kaihen/attach` (**GPL-2.0-only**) alongside MIT-licensed source (`s2_universal.c`), making the compiled module **GPLv2**.
+* `kaihen-patched/` is licensed under the **GNU General Public License v2.0** (see [kaihen-patched/LICENSE](kaihen-patched/LICENSE)), with `libkaihen/` under the **ISC License**.
+* `hbloader-patched/` is licensed under the **ISC License** (see [hbloader-patched/LICENSE.md](hbloader-patched/LICENSE.md)), with OunceDVR's additions (`s2_hbl_h264.{c,h}`) under the **MIT License**.

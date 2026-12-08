@@ -253,3 +253,112 @@ endif()
         COMMENT "Bundling runtime DLLs into $<TARGET_FILE_DIR:OunceDVR>"
     )
 endif()
+
+# --- Bundle OunceDVR + third-party licenses into build/dist/licenses/ ---
+set(_lic_prefixes "")
+foreach(_d IN LISTS OUNCEDVR_DLL_SEARCH_DIRS)
+    if(_d)
+        get_filename_component(_p "${_d}/.." ABSOLUTE)
+        list(APPEND _lic_prefixes "${_d}" "${_p}")
+    endif()
+endforeach()
+get_filename_component(_cc_bin_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+get_filename_component(_cc_prefix "${_cc_bin_dir}/.." ABSOLUTE)
+list(APPEND _lic_prefixes "${_cc_prefix}")
+if(CMAKE_PREFIX_PATH)
+    list(APPEND _lic_prefixes ${CMAKE_PREFIX_PATH})
+endif()
+if(APPLE)
+    list(APPEND _lic_prefixes "/opt/homebrew" "/usr/local")
+elseif(UNIX)
+    list(APPEND _lic_prefixes "/usr" "/usr/local")
+endif()
+list(REMOVE_DUPLICATES _lic_prefixes)
+
+set(_license_script "${CMAKE_CURRENT_BINARY_DIR}/bundle_licenses_$<CONFIG>.cmake")
+file(GENERATE OUTPUT "${_license_script}" CONTENT
+"set(_out \"$<TARGET_FILE_DIR:OunceDVR>/licenses\")
+file(MAKE_DIRECTORY \"\${_out}\")
+set(_prefixes \"${_lic_prefixes}\")
+set(_repo_license \"${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE\")
+set(_ffmpeg_root \"${FFMPEG_ROOT}\")
+set(_have_usb \"${OUNCEDVR_USB_FOUND}\")
+
+function(_copy_first_license _label _dest_name)
+    foreach(_cand IN LISTS ARGN)
+        if(_cand AND EXISTS \"\${_cand}\" AND NOT IS_DIRECTORY \"\${_cand}\")
+            configure_file(\"\${_cand}\" \"\${_out}/\${_dest_name}\" COPYONLY)
+            message(STATUS \"Bundled \${_label} license: \${_dest_name}\")
+            return()
+        endif()
+    endforeach()
+    message(WARNING \"Could not locate \${_label} license file to copy into \${_out}\")
+endfunction()
+
+# 1. OunceDVR (MIT)
+_copy_first_license(\"OunceDVR\" \"OunceDVR-LICENSE.txt\"
+    \"\${_repo_license}\"
+    \"${CMAKE_CURRENT_SOURCE_DIR}/LICENSE\"
+)
+
+# 2. SDL2 (zlib)
+set(_sdl2_cands \"\")
+foreach(_p IN LISTS _prefixes)
+    list(APPEND _sdl2_cands
+        \"\${_p}/share/licenses/SDL2/LICENSE.txt\"
+        \"\${_p}/share/licenses/sdl2/LICENSE.txt\"
+        \"\${_p}/share/sdl2/copyright\"
+        \"\${_p}/share/doc/libsdl2-dev/copyright\"
+        \"\${_p}/share/doc/SDL2/LICENSE.txt\"
+        \"\${_p}/opt/sdl2/LICENSE.txt\"
+    )
+endforeach()
+_copy_first_license(\"SDL2\" \"SDL2-LICENSE.txt\" \${_sdl2_cands})
+
+# 3. FFmpeg (LGPL / GPL depending on build)
+set(_ff_cands \"\")
+if(_ffmpeg_root)
+    list(APPEND _ff_cands
+        \"\${_ffmpeg_root}/LICENSE.txt\"
+        \"\${_ffmpeg_root}/LICENSE.md\"
+        \"\${_ffmpeg_root}/LICENSE\"
+        \"\${_ffmpeg_root}/COPYING.GPLv3\"
+        \"\${_ffmpeg_root}/COPYING.GPLv2\"
+        \"\${_ffmpeg_root}/COPYING.LGPLv2.1\"
+    )
+endif()
+foreach(_p IN LISTS _prefixes)
+    list(APPEND _ff_cands
+        \"\${_p}/share/licenses/ffmpeg/LICENSE.md\"
+        \"\${_p}/share/licenses/ffmpeg/LICENSE\"
+        \"\${_p}/share/licenses/ffmpeg/COPYING.GPLv3\"
+        \"\${_p}/share/licenses/ffmpeg/COPYING.GPLv2\"
+        \"\${_p}/share/licenses/ffmpeg/COPYING.LGPLv2.1\"
+        \"\${_p}/share/ffmpeg/copyright\"
+        \"\${_p}/share/doc/ffmpeg/LICENSE.md\"
+        \"\${_p}/share/doc/libavcodec-dev/copyright\"
+        \"\${_p}/opt/ffmpeg/LICENSE.md\"
+    )
+endforeach()
+_copy_first_license(\"FFmpeg\" \"FFmpeg-LICENSE.txt\" \${_ff_cands})
+
+# 4. libusb-1.0 (LGPLv2.1, only when enabled & linked)
+if(_have_usb)
+    set(_usb_cands \"\")
+    foreach(_p IN LISTS _prefixes)
+        list(APPEND _usb_cands
+            \"\${_p}/share/licenses/libusb/COPYING\"
+            \"\${_p}/share/licenses/libusb-1.0/COPYING\"
+            \"\${_p}/share/libusb/copyright\"
+            \"\${_p}/share/doc/libusb-1.0-0-dev/copyright\"
+            \"\${_p}/opt/libusb/COPYING\"
+        )
+    endforeach()
+    _copy_first_license(\"libusb\" \"libusb-LICENSE.txt\" \${_usb_cands})
+endif()
+")
+
+add_custom_command(TARGET OunceDVR POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -P "${_license_script}"
+    COMMENT "Bundling licenses into $<TARGET_FILE_DIR:OunceDVR>/licenses"
+)

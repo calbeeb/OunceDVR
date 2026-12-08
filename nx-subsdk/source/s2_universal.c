@@ -2103,7 +2103,7 @@ static void bg_thread_main(void* arg) {
                 /* Skip GetFilesystemRoot (g_fs_root_h) to keep tight SW1 donor handle tables (e.g. 145) free */
                 HenPluginName pname;
                 memset(&pname, 0, sizeof(pname));
-                memcpy(pname.name, "OunceDVR", 12);
+                memcpy(pname.name, "OunceDVR", 8);
                 Handle plug_h = INVALID_HANDLE;
                 if (R_SUCCEEDED(serviceDispatchIn(&hen, HenHomebrewCommand_OpenPlugin, pname,
                         .out_handle_attrs = { SfOutHandleAttr_HipcCopy },

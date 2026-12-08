@@ -47,7 +47,7 @@ uint32_t s2RelayOpen(void) {
     /* Open session to 003a published plugin "OunceDVR" */
     S2HenPluginName pname;
     memset(&pname, 0, sizeof(pname));
-    memcpy(pname.name, "OunceDVR", 12);
+    memcpy(pname.name, "OunceDVR", 8);
 
     Handle plug_h = INVALID_HANDLE;
     rc = serviceDispatchIn(&hen, HEN_HOMEBREW_CMD_OPEN_PLUGIN, pname,

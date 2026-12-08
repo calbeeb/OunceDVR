@@ -1,0 +1,171 @@
+name: Build Client
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libusb
+            curl
+            unzip
+            zip
+
+      - name: Download FFmpeg-Builds (win64 LGPL shared)
+        run: |
+          mkdir -p /tmp/ffmpeg-dl
+          curl -fSL "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" \
+            -o /tmp/ffmpeg-dl/ffmpeg.zip
+          unzip -q /tmp/ffmpeg-dl/ffmpeg.zip -d /tmp/ffmpeg-dl
+          FFMPEG_DIR="$(find /tmp/ffmpeg-dl -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          FFMPEG_WIN="$(cygpath -m "$FFMPEG_DIR")"
+          echo "FFMPEG_DIR=$FFMPEG_WIN" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        run: |
+          cmake -S client -B client/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFFMPEG_ROOT="$FFMPEG_DIR"
+          cmake --build client/build
+
+      - name: Package zip
+        run: |
+          mkdir -p release-out
+          (cd client/build/dist && zip -rq "$OLDPWD/release-out/stream_client-windows-x64.zip" .)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream_client-windows-x64
+          path: release-out/stream_client-windows-x64.zip
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libsdl2-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libusb-1.0-0-dev \
+            zip
+
+      - name: Configure and build
+        run: |
+          cmake -S client -B client/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build client/build
+
+      - name: Package zip
+        run: |
+          cp client/99-ouncedvr.rules client/build/dist/
+          mkdir -p release-out
+          (cd client/build/dist && zip -rq "$OLDPWD/release-out/stream_client-linux-${{ matrix.arch }}.zip" .)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream_client-linux-${{ matrix.arch }}
+          path: release-out/stream_client-linux-${{ matrix.arch }}.zip
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install cmake ninja pkg-config sdl2 ffmpeg libusb dylibbundler
+
+      - name: Configure and build
+        run: |
+          cmake -S client -B client/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOUNCEDVR_MACOS_BUNDLE=ON
+          cmake --build client/build
+
+      - name: Bundle dylibs and ad-hoc sign
+        run: |
+          APP="client/build/dist/OunceDVR.app"
+          dylibbundler -od -b \
+            -x "$APP/Contents/MacOS/OunceDVR" \
+            -d "$APP/Contents/libs" \
+            -p "@executable_path/../libs"
+          if [ -d "$APP/Contents/MacOS/licenses" ]; then
+            cp -R "$APP/Contents/MacOS/licenses" client/build/dist/licenses
+          fi
+          codesign --force --deep --sign - "$APP"
+
+      - name: Package zip
+        run: |
+          mkdir -p release-out
+          (cd client/build/dist && zip -rqy "$OLDPWD/release-out/stream_client-macos-arm64.zip" OunceDVR.app licenses)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream_client-macos-arm64
+          path: release-out/stream_client-macos-arm64.zip
+
+  attach-release:
+    name: Attach zips to GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Upload assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" artifacts/*/*.zip --clobber

@@ -208,14 +208,29 @@ static char* append_hex64(char* p, const char* end, u64 v) {
 
 /* --- Focus guard (100% hookless) --- */
 
-static bool is_app_in_focus(void) {
+static u64  g_focus_cache_tick = 0ULL;
+static bool g_focus_cache_val  = false;
+
+static bool is_app_in_focus_uncached(void) {
+    bool focused = true;
     if (nnAmIsInitializedAsApplication && !nnAmIsInitializedAsApplication()) {
-        return false;
+        focused = false;
+    } else if (nnOeGetCurrentFocusState) {
+        focused = (nnOeGetCurrentFocusState() & 0xFFu) == 1u;
     }
-    if (nnOeGetCurrentFocusState) {
-        return (nnOeGetCurrentFocusState() & 0xFFu) == 1u;
+    g_focus_cache_val  = focused;
+    g_focus_cache_tick = sw1_get_tick();
+    return focused;
+}
+
+/* Cached (~33 ms TTL = ~30 Hz) focus check for active streaming hot loop (avoids 480-1200/s Core 3 am IPC storm) */
+static bool is_app_in_focus(void) {
+    u64 now = sw1_get_tick();
+    u64 ttl = sw1_get_tick_freq() / 30ULL;
+    if (g_focus_cache_tick != 0ULL && now >= g_focus_cache_tick && (now - g_focus_cache_tick) < ttl) {
+        return g_focus_cache_val;
     }
-    return true;
+    return is_app_in_focus_uncached();
 }
 
 /* --- Low-level handle helpers --- */
@@ -1560,13 +1575,13 @@ static bool recover_from_suspend_in_place(void* tls, Handle enc_svc, u8* out_buf
         return false;
     }
     for (int i = 0; i < 16; i++) {
-        if (!is_app_in_focus()) {
+        if (!is_app_in_focus_uncached()) {
             *out_fail_stage = "FOCUS_LOST";
             return false;
         }
         svcSleepThread(10000000ULL);
     }
-    if (!is_app_in_focus()) {
+    if (!is_app_in_focus_uncached()) {
         *out_fail_stage = "FOCUS_LOST";
         return false;
     }
@@ -1649,7 +1664,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
     u32 stat_too_small = 0u;
 
     /* 1. Lease zero-copy TransferMemory (24 MiB work + 10 MiB 3-slot pool1) from 003a */
-    if (!is_app_in_focus()) {
+    if (!is_app_in_focus_uncached()) {
         fail_stage = "FOCUS_LOST";
         clean_disconnect = true;
         goto cleanup;
@@ -1803,7 +1818,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
     }
     close_raw(&enc_ev); /* 0x14 completed; busy-retry uses 2ms sleep fallback so we save a kernel handle */
     if (R_FAILED(rc = tipc_enc_outsize_76(enc_svc, &req_out_size))) { fail_stage = "ENC_76"; goto cleanup; }
-    if (!is_app_in_focus()) { fail_stage = "FOCUS_LOST"; clean_disconnect = true; goto cleanup; }
+    if (!is_app_in_focus_uncached()) { fail_stage = "FOCUS_LOST"; clean_disconnect = true; goto cleanup; }
     if (R_FAILED(rc = tipc_call_0(enc_svc, 0x15)))                  { fail_stage = "ENC_15"; goto cleanup; }
     enc_started = true;
 
@@ -2267,7 +2282,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
         stat_frames++;
     }
 
-    if (!is_app_in_focus() && strcmp(fail_stage, "OK") == 0) {
+    if (!is_app_in_focus_uncached() && strcmp(fail_stage, "OK") == 0) {
         fail_stage = "FOCUS_LOST";
         clean_disconnect = true;
     }
@@ -2438,7 +2453,7 @@ static void bg_thread_main(void* arg) {
     bool logged_wait_focus = false;
     bool lost_focus = false;
     while (true) {
-        if (!is_app_in_focus()) {
+        if (!is_app_in_focus_uncached()) {
             if (serviceIsActive(&g_relay_srv)) {
                 serviceClose(&g_relay_srv);
                 memset(&g_relay_srv, 0, sizeof(g_relay_srv));
@@ -2515,7 +2530,7 @@ static void bg_thread_main(void* arg) {
                 } else {
                     wait_slices = g_failed_scans * 20u; /* 2s, 4s, 6s, 8s progressive backoff */
                 }
-                for (u32 i = 0; i < wait_slices && is_app_in_focus(); i++) {
+                for (u32 i = 0; i < wait_slices && is_app_in_focus_uncached(); i++) {
                     svcSleepThread(100000000ULL);
                 }
                 continue;
@@ -2529,22 +2544,22 @@ static void bg_thread_main(void* arg) {
         Sw1SessionExit exit_kind = stream_sw1_h264_session(cached_gsv1, cached_src);
         if (exit_kind == SW1_SESS_FAST_RETRY) {
             /* Fast 150 ms retry for transient relay errors / TMEM unmap contention / 0x7f fallback */
-            for (int i = 0; i < 15 && is_app_in_focus(); i++) {
+            for (int i = 0; i < 15 && is_app_in_focus_uncached(); i++) {
                 svcSleepThread(10000000ULL);
             }
         } else if (exit_kind == SW1_SESS_SUSPENDED) {
             /* Post-suspend settle (160 ms) so HOME / X->Close unfreeze never re-acquires TMEM or flashes */
-            for (int i = 0; i < 16 && is_app_in_focus(); i++) {
+            for (int i = 0; i < 16 && is_app_in_focus_uncached(); i++) {
                 svcSleepThread(10000000ULL);
             }
         } else if (exit_kind == SW1_SESS_RES_MISMATCH) {
             /* 720p/res mismatch: sleep 1s with TMEM released so 003a falls back to MJPEG cleanly */
-            for (int i = 0; i < 10 && is_app_in_focus(); i++) {
+            for (int i = 0; i < 10 && is_app_in_focus_uncached(); i++) {
                 svcSleepThread(100000000ULL);
             }
         } else if (exit_kind == SW1_SESS_ERR) {
             /* Back off 5s strictly on 0-frame 0081 init failures, waking early if focus drops */
-            for (int i = 0; i < 50 && is_app_in_focus(); i++) {
+            for (int i = 0; i < 50 && is_app_in_focus_uncached(); i++) {
                 svcSleepThread(100000000ULL);
             }
         }
@@ -2552,11 +2567,12 @@ static void bg_thread_main(void* arg) {
 }
 
 __attribute__((visibility("hidden"))) void s2UniversalInit(void) {
-    /* Zero DT_INIT IPC: ONLY spawn bg_thread_main via weak nn::os::CreateThread/StartThread */
+    /* Zero DT_INIT IPC: ONLY spawn bg_thread_main via weak nn::os::CreateThread/StartThread.
+     * Priority 20 (below nn::os::DefaultThreadPriority = 16) so encoder never competes with game's main am message loop. */
     if (nnOsCreateThread && nnOsStartThread) {
         memset(g_bg_thread_obj, 0, sizeof(g_bg_thread_obj));
         if (R_SUCCEEDED(nnOsCreateThread(g_bg_thread_obj, bg_thread_main, NULL,
-                                         g_bg_stack, sizeof(g_bg_stack), 16))) {
+                                         g_bg_stack, sizeof(g_bg_stack), 20))) {
             nnOsStartThread(g_bg_thread_obj);
         }
     }

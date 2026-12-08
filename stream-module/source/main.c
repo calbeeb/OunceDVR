@@ -1279,20 +1279,19 @@ static Result s2_relay_enqueue_h264(u16 flags, u16 w, u16 h, const void* data, s
     }
 
     mutexLock(&s->mtx);
-    // Cap Wi-Fi wait to 250 ms (keep 2 s on USB/Ethernet) so a saturated Wi-Fi socket never stalls
-    // the single-threaded relay worker or HOME focus detection. Refresh g_tmem_lease_tick throughout,
-    // and only refresh g_last_hbl_pull_tick within the first 80 ms on Wi-Fi.
+    // Cap Wi-Fi wait to 600 ms (keep 2 s on USB/Ethernet) to ride out transient Wi-Fi RTO spikes
+    // without tearing down 0081 NVENC. Keep g_tmem_lease_tick and g_last_hbl_pull_tick refreshed
+    // while legitimately waiting so Home Tiles cannot sneak in mid-stall (s2_release_tmem_lease
+    // zeroes both immediately on clean focus-exit).
     bool is_wifi = !s->is_usb && !s->is_ethernet;
-    u64 max_wait_ns = is_wifi ? 250000000ULL : 2000000000ULL;
+    u64 max_wait_ns = is_wifi ? 600000000ULL : 2000000000ULL;
     u64 wait_start = armTicksToNs(armGetSystemTick());
     while (atomic_load(&g_running) && !s->stop && !s->error && s->ready_slot >= 0) {
         u64 cur_tick = armGetSystemTick();
         u64 cur_ns   = armTicksToNs(cur_tick);
         u64 waited   = (cur_ns >= wait_start) ? (cur_ns - wait_start) : 0ULL;
         atomic_store(&g_tmem_lease_tick, cur_tick);
-        if (!is_wifi || waited < 80000000ULL) {
-            atomic_store(&g_last_hbl_pull_tick, cur_tick);
-        }
+        atomic_store(&g_last_hbl_pull_tick, cur_tick);
         if (waited >= max_wait_ns) break;
         condvarWaitTimeout(&s->cv_space, &s->mtx, 20000000ULL);
     }
@@ -1675,6 +1674,7 @@ static void s2_relay_work_main(void* arg) {
                     }
                     mutexUnlock(&g_nv12_mtx);
                     if (src_ptr != NULL && copy_bytes > 0u) {
+                        armDCacheFlush(src_ptr, copy_bytes);
                         memcpy(out_ptr, src_ptr, copy_bytes);
                         mutexLock(&g_nv12_mtx);
                         g_nv12_reading_slot = -1;
@@ -1811,6 +1811,8 @@ static void s2_relay_work_main(void* arg) {
 
                     if (src_ptr != NULL && copy_bytes > 0u) {
                         u8* dst = g_tmem_pool_buf + (size_t)target_slot * S2_TMEM_SLOT_STRIDE;
+                        /* Flush vi2 DMA surface on-demand only when pulled by encoder (avoids 3.3 MiB Core 3 flush on skipped frames) */
+                        armDCacheFlush(src_ptr, copy_bytes);
                         memcpy(dst, src_ptr, copy_bytes);
                         armDCacheFlush(dst, copy_bytes);
                         mutexLock(&g_nv12_mtx);
@@ -2355,7 +2357,8 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
 
         int reading_slot = -1;
         if (hbl_pulling && cap_bytes <= S2_NV12_MAX_BYTES) {
-            armDCacheFlush(surf_tmem_buf[cur_slot], cap_bytes);
+            /* Defer armDCacheFlush(surf_tmem_buf[cur_slot], cap_bytes) until WAIT_SLOT/PULL_NV12
+             * actually pulls this frame so unpulled vi2 ticks never waste 3.3 MiB Core 3 flushes. */
             mutexLock(&g_nv12_mtx);
             g_nv12_src_ptr    = surf_tmem_buf[cur_slot];
             g_nv12_ready_slot = (int)cur_slot;
@@ -3121,7 +3124,7 @@ static void audio_thread_main(void* arg) {
 
 static void run_stream_server(void) {
     // Raise main thread from NPDM default 0x3a (58) to unified video stream priority 0x30 (48)
-    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: ctrl 0x2c > relay/sender/audio 0x2e > video 0x30).
+    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: relay/sender/audio 0x2e > ctrl/usb_ctrl/video 0x30).
     Result prio_rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30);
     if (R_FAILED(prio_rc)) {
         poc_log("[NET] svcSetThreadPriority(0x30) rc=0x%x", prio_rc);
@@ -3171,13 +3174,13 @@ static void run_stream_server(void) {
     mutexUnlock(&g_nifm_mtx);
 
     Thread ctrl_thr;
-    bool ctrl_started = s2_spawn_thread(&ctrl_thr, ctrl_thread_main, NULL, 0x10000, 0x2c, -2);
+    bool ctrl_started = s2_spawn_thread(&ctrl_thr, ctrl_thread_main, NULL, 0x10000, 0x30, -2);
 
     Thread audio_thr;
     bool audio_started = s2_spawn_thread(&audio_thr, audio_thread_main, NULL, 0x10000, 0x2e, -2);
 
     Thread usb_ctrl_thr, usb_sess_thr, usb_aud_thr;
-    bool usb_ctrl_started = s2_spawn_thread(&usb_ctrl_thr, usb_ctrl_thread_main, NULL, 0x8000, 0x2c, -2);
+    bool usb_ctrl_started = s2_spawn_thread(&usb_ctrl_thr, usb_ctrl_thread_main, NULL, 0x8000, 0x30, -2);
     bool usb_sess_started = s2_spawn_thread(&usb_sess_thr, usb_session_thread_main, NULL, 0x10000, 0x30, -2);
     bool usb_aud_started  = s2_spawn_thread(&usb_aud_thr, usb_audio_thread_main, NULL, 0x10000, 0x2e, -2);
 
@@ -3227,7 +3230,7 @@ static void run_stream_server(void) {
 
             int nodelay = 1;
             setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            int sndbuf = s2_query_is_ethernet() ? 0x80000 : 0x20000;
+            int sndbuf = s2_query_is_ethernet() ? 0x80000 : 0x40000;
             setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
             struct timeval sndto = { .tv_sec = 5, .tv_usec = 0 };
             setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));

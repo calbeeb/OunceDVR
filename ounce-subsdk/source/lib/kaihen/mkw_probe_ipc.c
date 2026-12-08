@@ -66,8 +66,8 @@ uint32_t mkwSpawnThread(void (*entry)(void*), void* arg) {
     if (!nnOsCreateThread || !nnOsStartThread)
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
     memset(s_BgThreadObj, 0, sizeof(s_BgThreadObj));
-    /* nn::os::DefaultThreadPriority = 16 */
-    Result rc = nnOsCreateThread(s_BgThreadObj, entry, arg, s_BgStack, sizeof(s_BgStack), 16);
+    /* Priority 20 (below nn::os::DefaultThreadPriority = 16) so encoder never competes with game's main am message loop */
+    Result rc = nnOsCreateThread(s_BgThreadObj, entry, arg, s_BgStack, sizeof(s_BgStack), 20);
     if (R_FAILED(rc)) return rc;
     nnOsStartThread(s_BgThreadObj);
     return 0;
@@ -660,10 +660,10 @@ bool mkwH264Start(MkwH264Test* ctx, uint32_t gsv_root_handle,
     }
 
     /* 3. Open VideoEncoderService: prefer refcounted nn::codec::video (avoids 0x200F3 in games that already opened 0x3fa) */
+    (void)cb;
     Handle enc = INVALID_HANDLE;
     if ((uintptr_t)&nnCodecVideoInitialize != 0 && (uintptr_t)&nnCodecVideoFinalize != 0 &&
         ((uintptr_t)&nnCodecCreateEncV1 != 0 || (uintptr_t)&nnCodecCreateEncV2 != 0)) {
-        if (cb) cb("PRE_CODEC_INIT");
         nnCodecVideoInitialize();
         ctx->video_init_mode = ((uintptr_t)&nnCodecCreateEncV1 != 0) ? 1u : 2u;
         ctx->rc_open_creator_3fa = 0;
@@ -701,8 +701,6 @@ bool mkwH264Start(MkwH264Test* ctx, uint32_t gsv_root_handle,
         return false;
     }
     ctx->initialized = true;
-
-    if (cb) cb("PRE_CONFIGURE_75");
 
     /* 5. 0x75 Configure("video/avc", 1920x1080 @ 60fps, 14 Mbps, GOP=60) */
     ctx->rc_configure_75 = tipc_enc_configure_75(enc, width, height, fps, bitrate_bps, 60u);
@@ -764,10 +762,10 @@ bool mkwH264StartTmem(MkwH264Test* ctx, uint32_t gsv_root_handle,
     ctx->out_capacity     = out_capacity;
 
     /* Open VideoEncoderService: prefer refcounted nn::codec::video (avoids 0x200F3 if game already opened 0x3fa) */
+    (void)cb;
     Handle enc = INVALID_HANDLE;
     if ((uintptr_t)&nnCodecVideoInitialize != 0 && (uintptr_t)&nnCodecVideoFinalize != 0 &&
         ((uintptr_t)&nnCodecCreateEncV1 != 0 || (uintptr_t)&nnCodecCreateEncV2 != 0)) {
-        if (cb) cb("PRE_CODEC_INIT");
         nnCodecVideoInitialize();
         ctx->video_init_mode = ((uintptr_t)&nnCodecCreateEncV1 != 0) ? 1u : 2u;
         ctx->rc_open_creator_3fa = 0;
@@ -805,7 +803,6 @@ bool mkwH264StartTmem(MkwH264Test* ctx, uint32_t gsv_root_handle,
     }
     ctx->initialized = true;
 
-    if (cb) cb("PRE_CONFIGURE_75");
     ctx->rc_configure_75 = tipc_enc_configure_75(enc, width, height, fps, bitrate_bps, 60u);
     if (R_FAILED(ctx->rc_configure_75)) {
         mkwH264Finish(ctx, NULL, NULL);

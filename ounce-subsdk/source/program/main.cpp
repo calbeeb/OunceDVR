@@ -111,13 +111,30 @@ extern "C" void nnOsExitProcessSym(void)
     __asm__("nnosExitProcess")
     __attribute__((weak, visibility("default")));
 
-static bool isAppInFocus() {
+static u64  s_FocusCacheTick = 0ULL;
+static bool s_FocusCacheVal  = false;
+
+static bool isAppInFocusUncached() {
+    bool focused = true;
     if (reinterpret_cast<uintptr_t>(&nnAmIsInitializedAsApplication) != 0u &&
         !nnAmIsInitializedAsApplication()) {
-        return false;
+        focused = false;
+    } else if (reinterpret_cast<uintptr_t>(&nnOeGetCurrentFocusState) != 0u) {
+        focused = (nnOeGetCurrentFocusState() & 0xFFu) == 1u;
     }
-    if (reinterpret_cast<uintptr_t>(&nnOeGetCurrentFocusState) == 0u) return true;
-    return (nnOeGetCurrentFocusState() & 0xFFu) == 1u;
+    s_FocusCacheVal  = focused;
+    s_FocusCacheTick = mkwGetTick();
+    return focused;
+}
+
+/* Cached (~33 ms TTL = ~30 Hz) focus check for active streaming hot loop (avoids 480-1200/s Core 3 am IPC storm) */
+static bool isAppInFocus() {
+    u64 now = mkwGetTick();
+    u64 ttl = getTickFreqHz() / 30ULL;
+    if (s_FocusCacheTick != 0ULL && now >= s_FocusCacheTick && (now - s_FocusCacheTick) < ttl) {
+        return s_FocusCacheVal;
+    }
+    return isAppInFocusUncached();
 }
 
 static u32 queryGsvHandle() {
@@ -271,14 +288,14 @@ static bool recoverFromSuspendInPlace(RelayStreamCtx& sc, u32& active_bitrate, u
         return false;
     }
 
-    /* (b) Sleep 160 ms in 10 ms slices checking s_Exiting + isAppInFocus() */
+    /* (b) Sleep 160 ms in 10 ms slices checking s_Exiting + uncached isAppInFocusUncached() */
     for (int i = 0; i < 16; i++) {
-        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+        if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocusUncached()) {
             return false;
         }
         mkwSleepMs(10u);
     }
-    if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+    if (s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocusUncached()) {
         return false;
     }
 
@@ -326,7 +343,7 @@ static bool recoverFromSuspendInPlace(RelayStreamCtx& sc, u32& active_bitrate, u
 
 /* Returns StreamExit_CleanDisconnect on viewer disconnect, StreamExit_ResMismatch on 720p fallback, else StreamExit_Error. */
 static StreamExit streamToRelay(u32 gsv) {
-    if (gsv == 0u || s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocus()) {
+    if (gsv == 0u || s_Exiting.load(std::memory_order_acquire) != 0u || !isAppInFocusUncached()) {
         return StreamExit_Error;
     }
 
@@ -412,12 +429,11 @@ static StreamExit streamToRelay(u32 gsv) {
     svcCloseHandle(tmem_pool);
     tmem_pool = INVALID_HANDLE;
 
-    if (s_Exiting.load(std::memory_order_seq_cst) != 0u || !isAppInFocus()) {
+    if (s_Exiting.load(std::memory_order_seq_cst) != 0u || !isAppInFocusUncached()) {
         mkwH264Finish(&s_Enc, cleanupImagePools, nullptr);
         s2RelayReleaseTmem();
-        logStatus("STREAM_STOPPING");
         s_EncRunning.store(0u, std::memory_order_seq_cst);
-        return StreamExit_Error;
+        return StreamExit_CleanDisconnect;
     }
 
     logStatus("STREAM_STARTED");
@@ -723,7 +739,9 @@ static StreamExit streamToRelay(u32 gsv) {
     if (tmem_work != INVALID_HANDLE) svcCloseHandle(tmem_work);
     if (tmem_pool != INVALID_HANDLE) svcCloseHandle(tmem_pool);
     s2RelayReleaseTmem();
-    logStatus(fast_retry ? "FAST_RETRY" : (sc.suspended ? "SUSPENDED" : (res_mismatch ? "RES_MISMATCH" : "STREAM_STOPPING")));
+    if (!clean_disconnect) {
+        logStatus(fast_retry ? "FAST_RETRY" : (sc.suspended ? "SUSPENDED" : (res_mismatch ? "RES_MISMATCH" : "STREAM_STOPPING")));
+    }
     s_EncRunning.store(0u, std::memory_order_seq_cst);
     if (fast_retry) return StreamExit_FastRetry;
     if (sc.suspended) return StreamExit_Suspended;
@@ -749,7 +767,7 @@ static void bgRelayStreamThread(void* arg) {
     if (s_Exiting.load(std::memory_order_acquire) != 0u) return;
 
     while (s_Exiting.load(std::memory_order_acquire) == 0u) {
-        if (!isAppInFocus()) {
+        if (!isAppInFocusUncached()) {
             if (s2RelayIsOpen()) {
                 s2RelayClose();
             }
@@ -761,7 +779,6 @@ static void bgRelayStreamThread(void* arg) {
                 mkwSleepMs(500u);
                 continue;
             }
-            logStatus("RELAY_CONNECTED_003A");
         }
 
         u32 viewer_active = 0u;
@@ -779,7 +796,7 @@ static void bgRelayStreamThread(void* arg) {
 
         u32 gsv = queryGsvHandle();
         if (s_Exiting.load(std::memory_order_acquire) != 0u) break;
-        if (gsv == 0u || !isAppInFocus()) {
+        if (gsv == 0u || !isAppInFocusUncached()) {
             mkwSleepMs(50u);
             continue;
         }
@@ -790,21 +807,21 @@ static void bgRelayStreamThread(void* arg) {
         /* FastRetry (transient relay error / TMEM unmap contention / 0x7f fallback): 150 ms.
          * Suspended: 160 ms settle. Resolution mismatch: 1 s. Repeated 0-frame 0081 init failure: 3 s. */
         if (exit_kind == StreamExit_FastRetry) {
-            for (int i = 0; i < 15 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
+            for (int i = 0; i < 15 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocusUncached(); i++) {
                 mkwSleepMs(10u);
             }
         } else if (exit_kind == StreamExit_Suspended) {
-            for (int i = 0; i < 16 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
+            for (int i = 0; i < 16 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocusUncached(); i++) {
                 mkwSleepMs(10u);
             }
         } else if (exit_kind == StreamExit_ResMismatch) {
-            for (int i = 0; i < 20 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
+            for (int i = 0; i < 20 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocusUncached(); i++) {
                 mkwSleepMs(50u);
             }
         } else if (exit_kind == StreamExit_CleanDisconnect || s_Enc.frames_submitted != 0u) {
             mkwSleepMs(50u);
         } else {
-            for (int i = 0; i < 60 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocus(); i++) {
+            for (int i = 0; i < 60 && s_Exiting.load(std::memory_order_acquire) == 0u && isAppInFocusUncached(); i++) {
                 mkwSleepMs(50u);
             }
         }

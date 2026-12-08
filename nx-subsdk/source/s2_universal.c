@@ -248,7 +248,7 @@ static void write_sd_log(const char* msg) {
 
     char path[0x301];
     memset(path, 0, sizeof(path));
-    memcpy(path, "/kaihen/s2-sw1-h264.log", 23);
+    memcpy(path, "/OunceDVR/logs/nx-h264.log", 26);
     size_t len = strlen(msg);
 
     /* Create file if missing (ignore PathAlreadyExists), then open in Write|Append mode */

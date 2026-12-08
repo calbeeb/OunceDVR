@@ -17,7 +17,7 @@
 //   M             : Mute / unmute audio
 //   Up / Down     : Increase / decrease audio volume (+/-5%)
 //   R / 7         : Toggle Home Screen 720p / 1080p tiles (game H.264 stays 1080p)
-//   [ / ] (- / =) : Decrease / increase game H.264 bitrate (6 / 8 / 10 / 14 / 20 / 30 / 50 / 75 / 100 Mbps)
+//   [ / ] (- / =) : Decrease / increase game H.264 bitrate (4 / 6 / 8 / 10 / 14 / 20 / 30 / 50 / 75 / 100 Mbps)
 //   V             : Toggle VSync
 //   Esc           : Unfocus IP -> close Settings Drawer -> quit
 //   Q             : Quit
@@ -104,11 +104,11 @@ typedef int sock_t;
 #define AUDIO_BLOCK_BYTES   3840u       /* 20 ms (960 frames * 4 bytes) */
 #define TCP_IDLE_TIMEOUT_MS 5000
 
-static const int kBitratePresets[] = { 6, 8, 10, 14, 20, 30, 50, 75, 100 };
+static const int kBitratePresets[] = { 4, 6, 8, 10, 14, 20, 30, 50, 75, 100 };
 #define NUM_BITRATE_PRESETS ((int)(sizeof(kBitratePresets) / sizeof(kBitratePresets[0])))
 
 static int bitrate_nearest_idx(int mbps) {
-    int best = 3; /* default 14 Mbps */
+    int best = 4; /* default 14 Mbps */
     int best_diff = INT_MAX;
     for (int i = 0; i < NUM_BITRATE_PRESETS; i++) {
         int d = abs(kBitratePresets[i] - mbps);
@@ -466,6 +466,7 @@ typedef struct {
     bool      is_usb;
     uint16_t  active_codec;
     int       active_bitrate_mbps;
+    int       switch_home_720p;   /* -1 = unknown, 0 = 1080p, 1 = 720p */
     int       switch_usb_enabled; /* -1 = unknown, 0 = OFF, 1 = ON */
     int       stream_w;
     int       stream_h;
@@ -485,6 +486,7 @@ typedef struct {
     bool         is_usb;
     uint16_t     active_codec;
     int          active_bitrate_mbps;
+    int          switch_home_720p;   /* -1 = unknown, 0 = 1080p, 1 = 720p */
     int          switch_usb_enabled; /* -1 = unknown, 0 = OFF, 1 = ON */
     int          stream_w;
     int          stream_h;
@@ -535,6 +537,7 @@ static void framestore_reset_telemetry(FrameStore* fs, bool is_usb) {
     fs->is_usb              = is_usb;
     fs->active_codec        = 0u;
     fs->active_bitrate_mbps = 0;
+    fs->switch_home_720p    = -1;
     fs->switch_usb_enabled  = -1;
     fs->stream_w            = 0;
     fs->stream_h      = 0;
@@ -924,6 +927,7 @@ typedef struct {
     const char* mode_prefix;
     bool        is_usb;
     int         last_sw_mbps;
+    int         last_sw_home_720p;
     int         last_sw_usb;
 } VideoDecState;
 
@@ -933,6 +937,7 @@ static void videodec_reset_session(VideoDecState* vs) {
     vs->codec_title_pending = false;
     vs->need_full_tile = false;
     vs->last_sw_mbps = 0;
+    vs->last_sw_home_720p = -1;
     vs->last_sw_usb  = -1;
     vs->frames = 0;
     vs->bytes_acc = 0;
@@ -947,18 +952,25 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
     const char* pfx = vs->mode_prefix ? vs->mode_prefix : "OunceDVR";
 
     /* Upper byte of S2StreamPacketHeader.flags carries Switch's live active bitrate in Mbps (2..100);
+       bit 6 (0x0040) carries Switch's persistent home_720p setting (1=720p, 0=1080p);
        bit 7 (0x0080) carries Switch's persistent usb_enabled setting (1=ON, 0=OFF). */
     int sw_mbps = (int)((flags >> 8) & 0xFFu);
+    int sw_home = ((flags & 0x0040u) != 0u) ? 1 : 0;
     int sw_usb  = ((flags & 0x0080u) != 0u) ? 1 : 0;
-    flags &= 0x007Fu;
+    flags &= 0x003Fu;
     if (vs->store && vs->store->mtx) {
-        bool br_chg  = (sw_mbps >= 2 && sw_mbps <= 100 && sw_mbps != vs->last_sw_mbps);
-        bool usb_chg = (sw_usb != vs->last_sw_usb);
-        if (br_chg || usb_chg) {
+        bool br_chg   = (sw_mbps >= 2 && sw_mbps <= 100 && sw_mbps != vs->last_sw_mbps);
+        bool home_chg = (sw_home != vs->last_sw_home_720p);
+        bool usb_chg  = (sw_usb != vs->last_sw_usb);
+        if (br_chg || home_chg || usb_chg) {
             SDL_LockMutex(vs->store->mtx);
             if (br_chg) {
                 vs->last_sw_mbps = sw_mbps;
                 vs->store->active_bitrate_mbps = sw_mbps;
+            }
+            if (home_chg) {
+                vs->last_sw_home_720p = sw_home;
+                vs->store->switch_home_720p = sw_home;
             }
             if (usb_chg) {
                 vs->last_sw_usb = sw_usb;
@@ -1820,7 +1832,7 @@ static bool session_start(StreamSession* sess, AudioState* audio, FrameStore* st
     sess->ctrl.ctrl_port    = sess->ctrl_port;
     sess->ctrl.running      = &sess->running;
     sess->ctrl.want_br_mbps = init_bitrate_mbps;
-    sess->ctrl.has_br       = push_br && (usb_mode || init_bitrate_mbps <= 14);
+    sess->ctrl.has_br       = push_br;
     sess->ctrl.want_720p    = init_home_720p;
     sess->ctrl.has_res      = push_res;
     sess->ctrl.has_usb      = false;
@@ -2743,7 +2755,7 @@ static void gui_render_launcher(SDL_Renderer* ren, GuiState* g, const AppConfig*
     gui_draw_textbox(ren, g, ip_rect, &g->ip_box, !g->draft_usb_mode, "e.g. 192.168.1.100");
     y += 42;
 
-    /* Bitrate selector (6, 8, 10, 14, 20, 30, 50, 75, 100 Mbps) */
+    /* Bitrate selector (4, 6, 8, 10, 14, 20, 30, 50, 75, 100 Mbps) */
     char br_hdr[64];
     bool wifi_exp = (!g->draft_usb_mode && kBitratePresets[br_idx] > 20);
     snprintf(br_hdr, sizeof(br_hdr), "GAME H.264 BITRATE (%d Mbps)%s",
@@ -2765,13 +2777,13 @@ static void gui_render_launcher(SDL_Renderer* ren, GuiState* g, const AppConfig*
         }
     }
     y += 32;
-    int cols_r2 = 4;
+    int cols_r2 = 5;
     int bw2 = (pw - gap * (cols_r2 - 1)) / cols_r2;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         int idx = 5 + i;
         char lbl[16];
         snprintf(lbl, sizeof(lbl), "%dM", kBitratePresets[idx]);
-        SDL_Rect br_r = { px + i * (bw2 + gap), y, (i == 3) ? (pw - 3 * (bw2 + gap)) : bw2, 26 };
+        SDL_Rect br_r = { px + i * (bw2 + gap), y, (i == 4) ? (pw - 4 * (bw2 + gap)) : bw2, 26 };
         if (gui_button(ren, g, br_r, lbl, (br_idx == idx) ? BTN_ACTIVE : BTN_DEFAULT, true, 1.0f)) {
             act->do_set_bitrate = true;
             act->new_br_idx     = idx;
@@ -3097,12 +3109,12 @@ static void gui_render_streaming_overlay(SDL_Renderer* ren, GuiState* g, const A
             }
         }
         y += 31;
-        int bw2 = (pw - gap * 3) / 4;
-        for (int i = 0; i < 4; i++) {
+        int bw2 = (pw - gap * 4) / 5;
+        for (int i = 0; i < 5; i++) {
             int idx = 5 + i;
             char btxt[12];
             snprintf(btxt, sizeof(btxt), "%dM", kBitratePresets[idx]);
-            SDL_Rect br_r = { px + i * (bw2 + gap), y, (i == 3) ? (pw - 3 * (bw2 + gap)) : bw2, 26 };
+            SDL_Rect br_r = { px + i * (bw2 + gap), y, (i == 4) ? (pw - 4 * (bw2 + gap)) : bw2, 26 };
             if (gui_button(ren, g, br_r, btxt, (br_show == kBitratePresets[idx]) ? BTN_ACTIVE : BTN_DEFAULT, true, 1.0f)) {
                 act->do_set_bitrate = true;
                 act->new_br_idx     = idx;
@@ -3359,6 +3371,7 @@ int main(int argc, char** argv) {
     FrameStore store;
     memset(&store, 0, sizeof(store));
     store.mtx = SDL_CreateMutex();
+    store.switch_home_720p   = -1;
     store.switch_usb_enabled = -1;
     snprintf(store.title, sizeof(store.title), "OunceDVR");
 
@@ -3625,6 +3638,7 @@ int main(int argc, char** argv) {
         tel.is_usb              = store.is_usb;
         tel.active_codec        = store.active_codec;
         tel.active_bitrate_mbps = store.active_bitrate_mbps;
+        tel.switch_home_720p    = store.switch_home_720p;
         tel.switch_usb_enabled  = store.switch_usb_enabled;
         tel.stream_w            = store.stream_w;
         tel.stream_h            = store.stream_h;
@@ -3649,24 +3663,30 @@ int main(int argc, char** argv) {
         }
         SDL_UnlockMutex(store.mtx);
 
+        bool sync_config_dirty = false;
         /* Sync live Switch-reported bitrate into UI whenever Switch reports a change while streaming */
         if (gui.mode == UI_MODE_STREAMING &&
             tel.active_bitrate_mbps >= 2 && tel.active_bitrate_mbps <= 100 &&
             tel.active_bitrate_mbps != gui.last_synced_sw_mbps) {
             gui.last_synced_sw_mbps = tel.active_bitrate_mbps;
             gui.bitrate_mbps        = tel.active_bitrate_mbps;
+            cfg.bitrate_mbps        = tel.active_bitrate_mbps;
             br_idx                  = bitrate_nearest_idx(tel.active_bitrate_mbps);
             shown_title[0]          = '\0';
+            sync_config_dirty       = true;
             need_redraw             = true;
         }
-        /* Sync live Switch Home Screen resolution (1080p vs 720p) into UI whenever Switch reports a change */
-        if (gui.mode == UI_MODE_STREAMING &&
-            tel.active_codec != 0u && tel.active_codec != CODEC_H264 && tel.stream_h > 0) {
-            int sw_home_720p = (tel.stream_h <= 720) ? 1 : 0;
-            if (sw_home_720p != gui.last_synced_home_720p) {
+        /* Sync live Switch Home Screen resolution (bit 6 of flags, works in both H.264 & Home Tiles) */
+        if (gui.mode == UI_MODE_STREAMING) {
+            int sw_home_720p = tel.switch_home_720p;
+            if (sw_home_720p < 0 && tel.active_codec != 0u && tel.active_codec != CODEC_H264 && tel.stream_h > 0) {
+                sw_home_720p = (tel.stream_h <= 720) ? 1 : 0;
+            }
+            if (sw_home_720p >= 0 && sw_home_720p != gui.last_synced_home_720p) {
                 gui.last_synced_home_720p = sw_home_720p;
                 cfg.home_720p             = (sw_home_720p != 0);
                 shown_title[0]            = '\0';
+                sync_config_dirty         = true;
                 need_redraw               = true;
             }
         }
@@ -3756,7 +3776,7 @@ int main(int argc, char** argv) {
         }
 
         /* Apply UI / Hotkey Actions cleanly */
-        bool config_dirty = false;
+        bool config_dirty = sync_config_dirty;
 
         if (act.do_toggle_drawer && gui.mode == UI_MODE_STREAMING) {
             gui.drawer_open = !gui.drawer_open;
@@ -3901,7 +3921,7 @@ int main(int argc, char** argv) {
                 config_save(&cfg);
                 config_dirty = false;
 
-                bool push_br  = from_launcher && launcher_edited_br && (cfg.usb_mode || cfg.bitrate_mbps <= 14);
+                bool push_br  = from_launcher && launcher_edited_br;
                 bool push_res = from_launcher && launcher_edited_res;
                 launcher_edited_br  = false;
                 launcher_edited_res = false;

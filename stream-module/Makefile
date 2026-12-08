@@ -28,6 +28,7 @@ LIBS    := -L$(KAIHEN_DIR)/libkaihen/build -L$(DEVKITPRO)/portlibs/switch2/lib -
            -lkaihen_plugin -lounce_core
 
 OBJS := $(BUILD)/main.o
+KAIHEN_PLUGIN_LIB := $(wildcard $(KAIHEN_DIR)/libkaihen/build/libkaihen_plugin.a)
 
 all: $(TARGET).nso
 
@@ -37,8 +38,8 @@ $(BUILD):
 $(BUILD)/%.o: source/%.c source/poc_tipc.h | $(BUILD)
 	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
 
-$(BUILD)/$(TARGET).elf: $(OBJS)
-	$(PREFIX)gcc $(LDFLAGS) $^ $(LIBS) -o $@
+$(BUILD)/$(TARGET).elf: $(OBJS) $(KAIHEN_PLUGIN_LIB)
+	$(PREFIX)gcc $(LDFLAGS) $(OBJS) $(LIBS) -o $@
 
 $(TARGET).nso: $(BUILD)/$(TARGET).elf
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@

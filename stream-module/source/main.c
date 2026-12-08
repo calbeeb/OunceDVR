@@ -29,15 +29,15 @@ size_t __nx_heap_size = 0x4400000; // 68 MiB heap (15.5 MiB base + 32 MiB work +
 void __appInit(void) {}
 void __appExit(void) {}
 
-#define S2_LOG_PATH     "sdmc:/kaihen/gsv3-vi2-poc.log"
-#define S2_NSO_PATH     "sdmc:/kaihen/plugins/gsv3-vi2-poc.nso"
+#define S2_LOG_PATH     "sdmc:/OunceDVR/logs/plugin.log"
+#define S2_NSO_PATH     "sdmc:/kaihen/plugins/OunceDVR.nso"
 #define S2_HBL_PATH     "sdmc:/kaihen/bin/game/main"
 #define S2_ATTACH_PATH  "sdmc:/kaihen/bin/attach/subsdk"
 #define S2_INI_PATH      "sdmc:/kaihen/config/kaihen.ini"
 #define S2_SETTINGS_PATH        "sdmc:/config/ouncedvr/config.ini"
 #define S2_SETTINGS_PREV_PATH   "sdmc:/config/s2-streamer/config.ini"
 #define S2_SETTINGS_LEGACY_PATH "sdmc:/kaihen/config/s2_streamer.ini"
-#define S2_GAMELOG_PATH  "sdmc:/kaihen/s2-game-h264.log"
+#define S2_GAMELOG_PATH  "sdmc:/OunceDVR/logs/ounce-h264.log"
 #define S2_CTRL_PORT    9090u
 #define S2_STREAM_PORT  9091u
 #define S2_CAP_W        1920u
@@ -86,7 +86,7 @@ _Static_assert((size_t)S2_TMEM_NUM_SLOTS * S2_TMEM_SLOT_STRIDE <= S2_TMEM_POOL_B
 typedef struct __attribute__((packed)) {
     uint32_t magic;        // S2_MAGIC ("S2ST")
     uint16_t codec;        // 1 = MJPEG (Home Menu), 2 = H.264 (In-Game)
-    uint16_t flags;        // bit0 = keyframe/IDR/full_tile, bit1 = CSD (SPS/PPS), bit7 = usb_enabled, bits 8..15 = active H.264 bitrate (Mbps, 2..100)
+    uint16_t flags;        // bit0 = keyframe/IDR/full_tile, bit1 = CSD (SPS/PPS), bit6 = home_720p, bit7 = usb_enabled, bits 8..15 = active H.264 bitrate (Mbps, 2..100)
     uint32_t payload_len;
     uint32_t width_height; // (width << 16) | height
 } S2StreamPacketHeader;
@@ -731,7 +731,7 @@ static void ctrl_thread_main(void* arg) {
                 free(log_copy);
             } else if (strcmp(line, "GETGAMELOG") == 0 || strcmp(line, "GETINI") == 0 || strcmp(line, "GETHBLLOG") == 0) {
                 const char* p = (strcmp(line, "GETGAMELOG") == 0) ? S2_GAMELOG_PATH :
-                                (strcmp(line, "GETHBLLOG") == 0) ? "sdmc:/kaihen/s2-hbl-h264.log" : S2_INI_PATH;
+                                (strcmp(line, "GETHBLLOG") == 0) ? "sdmc:/OunceDVR/logs/hb-h264.log" : S2_INI_PATH;
                 FILE* gf = fopen(p, "rb");
                 if (gf) {
                     char fbuf[4096];
@@ -1086,13 +1086,6 @@ static Mutex        g_active_sender_mtx;
 static Mutex        g_stream_session_mtx;
 static AsyncSender* g_active_sender = NULL;
 
-static bool s2_is_active_wifi_stream(void) {
-    mutexLock(&g_active_sender_mtx);
-    bool is_wifi = (g_active_sender != NULL && !g_active_sender->is_usb && !g_active_sender->is_ethernet);
-    mutexUnlock(&g_active_sender_mtx);
-    return is_wifi;
-}
-
 static void async_sender_main(void* varg) {
     AsyncSender* s = (AsyncSender*)varg;
     while (true) {
@@ -1146,7 +1139,8 @@ static void s2_wifi_note_wait(u64 wait_ns, u64 now_ns, bool hard_timeout) {
             u32 next_mbps = (cur_mbps > 14u) ? 14u :
                             (cur_mbps > 10u) ? 10u :
                             (cur_mbps > 8u)  ? 8u  :
-                            (cur_mbps > 6u)  ? 6u  : cur_mbps;
+                            (cur_mbps > 6u)  ? 6u  :
+                            (cur_mbps > 4u)  ? 4u  : cur_mbps;
             if (next_mbps < cur_mbps) {
                 s2_set_bitrate_mbps_transient(next_mbps);
                 s_wifi_stepdown_ns = now_ns;
@@ -1197,11 +1191,12 @@ static Result s2_relay_enqueue_h264(u16 flags, u16 w, u16 h, const void* data, s
     int free_slot = (s->sending_slot == 0) ? 1 : 0;
     u8* dst = s->buf[free_slot];
     u32 active_mbps = s2_get_active_bitrate_mbps();
-    u16 usb_bit = atomic_load(&g_usb_enabled) ? 0x0080u : 0u;
+    u16 home_bit = atomic_load(&g_mjpeg_720p) ? 0x0040u : 0u;
+    u16 usb_bit  = atomic_load(&g_usb_enabled) ? 0x0080u : 0u;
     S2StreamPacketHeader hdr;
     hdr.magic        = S2_MAGIC;
     hdr.codec        = S2_CODEC_H264;
-    hdr.flags        = (u16)((flags & 0x007Fu) | usb_bit | ((active_mbps & 0xFFu) << 8));
+    hdr.flags        = (u16)((flags & 0x003Fu) | home_bit | usb_bit | ((active_mbps & 0xFFu) << 8));
     hdr.payload_len  = (u32)size;
     hdr.width_height = ((u32)w << 16) | (u32)h;
     memcpy(dst, &hdr, sizeof(hdr));
@@ -1706,10 +1701,7 @@ static void s2_relay_work_main(void* arg) {
             atomic_store(&g_usb_enabled, in_set.usb_enabled != 0u);
             atomic_store(&g_mjpeg_720p, in_set.home_720p != 0u);
             if (in_set.bitrate_mbps >= 2u && in_set.bitrate_mbps <= 100u) {
-                atomic_store(&g_h264_saved_mbps, in_set.bitrate_mbps);
-                u32 active_mbps = (s2_is_active_wifi_stream() && in_set.bitrate_mbps > 14u)
-                                  ? 14u : in_set.bitrate_mbps;
-                s2_set_bitrate_mbps_transient(active_mbps);
+                s2_set_bitrate_mbps(in_set.bitrate_mbps);
             }
             s2_save_settings_ini();
             poc_log("[RELAY] SET_SETTINGS usb=%u 720p=%u br=%uM",
@@ -2358,11 +2350,12 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             }
             u8* dst = sender_ptr->buf[free_slot];
             u32 active_mbps = s2_get_active_bitrate_mbps();
-            u16 usb_bit = atomic_load(&g_usb_enabled) ? 0x0080u : 0u;
+            u16 home_bit = atomic_load(&g_mjpeg_720p) ? 0x0040u : 0u;
+            u16 usb_bit  = atomic_load(&g_usb_enabled) ? 0x0080u : 0u;
             S2StreamPacketHeader hdr;
             hdr.magic        = S2_MAGIC;
             hdr.codec        = S2_CODEC_TILE_DELTA;
-            hdr.flags        = (u16)((do_full ? 1u : 0u) | usb_bit | ((active_mbps & 0xFFu) << 8));
+            hdr.flags        = (u16)((do_full ? 1u : 0u) | home_bit | usb_bit | ((active_mbps & 0xFFu) << 8));
             hdr.payload_len  = (u32)payload_len;
             hdr.width_height = (out_w << 16) | out_h;
             memcpy(dst, &hdr, sizeof(hdr));
@@ -2556,17 +2549,14 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
         return;
     }
 
-    // Auto-cap Wi-Fi connect to <=14 Mbps so a saved 30-100 Mbps USB/Ethernet setting never chokes Wi-Fi;
-    // USB-C and docked Gigabit Ethernet restore the full saved bitrate automatically.
+    // Apply the saved bitrate for all transports; s2_wifi_note_wait() handles dynamic stepdown on Wi-Fi congestion.
     {
         u32 saved_mbps = atomic_load(&g_h264_saved_mbps);
-        bool is_wifi = !is_usb && !sender.is_ethernet;
-        u32 target_mbps = (is_wifi && saved_mbps > 14u) ? 14u : saved_mbps;
         if (!is_usb) {
             poc_log("[STREAM] TCP transport=%s (saved=%uM active=%uM)",
-                    sender.is_ethernet ? "Ethernet" : "Wi-Fi", saved_mbps, target_mbps);
+                    sender.is_ethernet ? "Ethernet" : "Wi-Fi", saved_mbps, saved_mbps);
         }
-        s2_set_bitrate_mbps_transient(target_mbps);
+        s2_set_bitrate_mbps_transient(saved_mbps);
     }
 
     // Publish active sender to kaiHEN IPC relay so games (subsdk9) & NROs (hbl) share this stream!

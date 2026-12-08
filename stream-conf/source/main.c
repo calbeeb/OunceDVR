@@ -32,7 +32,7 @@ typedef struct {
 } S2RelaySettings;
 _Static_assert(sizeof(S2RelaySettings) == 16, "S2RelaySettings size");
 
-static const u32 kBitrates[] = { 4, 6, 8, 10, 14, 20, 30, 45, 60, 80, 100 };
+static const u32 kBitrates[] = { 4, 6, 8, 10, 14, 20, 30, 50, 75, 100 };
 #define NUM_BITRATES ((int)(sizeof(kBitrates) / sizeof(kBitrates[0])))
 
 /* Neutral monochrome / dark-charcoal palette (zero blue/cyan tint) */

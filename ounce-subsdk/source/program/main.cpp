@@ -128,7 +128,7 @@ static void logStatus(const char* msg) {
     if (n > 0) {
         size_t len = (size_t)n;
         if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-        mkwWriteSdLog("/kaihen/s2-game-h264.log", buf, len);
+        mkwWriteSdLog("/OunceDVR/logs/ounce-h264.log", buf, len);
     }
 }
 

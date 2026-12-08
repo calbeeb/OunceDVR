@@ -22,6 +22,7 @@ LDFLAGS  := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections
 LIBS     := -L$(KAIHEN_DIR)/libkaihen/build -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib -lkaihen -lounce
 
 OBJS := $(BUILD)/main.o
+KAIHEN_LIB := $(wildcard $(KAIHEN_DIR)/libkaihen/build/libkaihen.a)
 
 all: $(TARGET).nro
 
@@ -31,8 +32,8 @@ $(BUILD):
 $(BUILD)/%.o: source/%.c | $(BUILD)
 	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
 
-$(BUILD)/$(TARGET).elf: $(OBJS)
-	$(PREFIX)gcc $(LDFLAGS) $^ $(LIBS) -o $@
+$(BUILD)/$(TARGET).elf: $(OBJS) $(KAIHEN_LIB)
+	$(PREFIX)gcc $(LDFLAGS) $(OBJS) $(LIBS) -o $@
 
 $(BUILD)/$(TARGET).nacp: | $(BUILD)
 	$(DEVKITPRO)/tools/bin/nacptool --create "$(APP_TITLE)" "$(APP_AUTHOR)" "$(APP_VERSION)" $@

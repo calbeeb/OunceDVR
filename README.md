@@ -56,6 +56,7 @@ Download `stream_client-<PLATFORM>.zip` from the latest release according to the
 ### Switch 2 Usage
  
 With the correct files on the SD card, the stream should be available as soon as you have run your exploit again.
+USB streaming requires enabling from the config .nro first
 
 ### Client Usage
 
@@ -67,7 +68,6 @@ Move your mouse in the window to show quick acess buttons for settings, or open 
   * Either the Switch 2 or the client device is connected via ethernet, and the other device has a strong and uncongested 5Ghz connection
   * Both devices are connected via ethernet
 * Resolution: only applies to the "Home Tiles" capture method. Select 720p if your network sometimes struggles with the 50Mbps required by 1080p, or you'd like a more consistent 60fps
-* Idle USB-C: setting to off allows other apps to make use of the USB-C port when no stream client is connected 
 
 ## Building
 

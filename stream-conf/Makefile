@@ -11,7 +11,7 @@ include $(DEVKITPRO)/libounce/switch2_cpu.mk
 
 APP_VERSION := 1.1.0
 APP_TITLE   := OunceDVR Config
-APP_AUTHOR  := rushinzz
+APP_AUTHOR  := rushinzz, calbeeb
 
 MTP_FLAG := $(shell $(PREFIX)gcc -mtp=soft -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mtp=soft)
 ARCH     := $(SWITCH2_CPU) $(MTP_FLAG) -fPIE

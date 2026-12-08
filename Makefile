@@ -56,7 +56,7 @@ sdcard: kaihen hbloader plugin conf ounce-subsdk nx-subsdk
 		"$(DIST_SD)/kaihen/plugins" \
 		"$(DIST_SD)/kaihen/subsdks" \
 		"$(DIST_SD)/kaihen/subsdks-sw1" \
-		"$(DIST_SD)/switch"
+		"$(DIST_SD)/switch/OunceDVR"
 	cp "$(KAIHEN_DIR)/hen/build/main" "$(DIST_SD)/kaihen/bin/hen/main"
 	cp "$(KAIHEN_DIR)/ro/build/main" "$(DIST_SD)/kaihen/bin/ro/main"
 	cp "$(KAIHEN_DIR)/attach/build/subsdk" "$(DIST_SD)/kaihen/bin/attach/subsdk"
@@ -65,7 +65,7 @@ sdcard: kaihen hbloader plugin conf ounce-subsdk nx-subsdk
 	cp "$(ROOT_DIR)/stream-module/OunceDVR.nso" "$(DIST_SD)/kaihen/plugins/OunceDVR.nso"
 	cp "$(ROOT_DIR)/ounce-subsdk/deploy/ouncedvr-Native_subsdk.nso" "$(DIST_SD)/kaihen/subsdks/ouncedvr-Native_subsdk.nso"
 	cp "$(ROOT_DIR)/nx-subsdk/build/ouncedvr-NX_subsdk.nso" "$(DIST_SD)/kaihen/subsdks-sw1/ouncedvr-NX_subsdk.nso"
-	cp "$(ROOT_DIR)/stream-conf/OunceDVR.nro" "$(DIST_SD)/switch/OunceDVR.nro"
+	cp "$(ROOT_DIR)/stream-conf/OunceDVR.nro" "$(DIST_SD)/switch/OunceDVR/OunceDVR.nro"
 	@echo "Staged Switch 2 SD card layout in $(DIST_SD)/"
 
 clean:

@@ -1,0 +1,7 @@
+# OunceDVR (USB-C High-Speed Bulk 1209:BEEB)
+# Works on both systemd (udev) and non-systemd distros like Artix Linux (eudev).
+# Install:
+#   sudo cp 99-ouncedvr.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="beeb", MODE="0666", TAG+="uaccess"

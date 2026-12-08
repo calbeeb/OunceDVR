@@ -1,0 +1,6 @@
+[submodule "kaihen-patched"]
+	path = kaihen-patched
+	url = https://github.com/calbeeb/kaihen-dvr.git
+[submodule "hbloader-patched"]
+	path = hbloader-patched
+	url = https://github.com/calbeeb/ounce-hbloader-dvr.git

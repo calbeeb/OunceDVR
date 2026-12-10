@@ -135,10 +135,54 @@ jobs:
             -x "$APP/Contents/MacOS/OunceDVR" \
             -d "$APP/Contents/libs" \
             -p "@executable_path/../libs"
+
+          # Homebrew's sdl2 is sdl2-compat, which dlopen()s @loader_path/libSDL3.dylib
+          # at runtime (invisible to dylibbundler's static otool -L scan).
+          SDL3_PREFIX="$(brew --prefix sdl3 2>/dev/null || true)"
+          SDL3_SRC=""
+          for cand in \
+            "${SDL3_PREFIX}/lib/libSDL3.0.dylib" \
+            "${SDL3_PREFIX}/lib/libSDL3.dylib" \
+            "$(brew --prefix)/lib/libSDL3.0.dylib" \
+            "$(brew --prefix)/lib/libSDL3.dylib"; do
+            if [ -f "$cand" ]; then
+              SDL3_SRC="$cand"
+              break
+            fi
+          done
+          if [ -n "$SDL3_SRC" ]; then
+            cp -L "$SDL3_SRC" "$APP/Contents/libs/libSDL3.dylib"
+            chmod 644 "$APP/Contents/libs/libSDL3.dylib"
+            install_name_tool -id "@executable_path/../libs/libSDL3.dylib" "$APP/Contents/libs/libSDL3.dylib"
+            if otool -L "$APP/Contents/libs/libSDL3.dylib" | tail -n +2 | grep -qvE '^[[:space:]]*(/usr/lib/|/System/|@)'; then
+              dylibbundler -of -b \
+                -x "$APP/Contents/libs/libSDL3.dylib" \
+                -d "$APP/Contents/libs" \
+                -p "@executable_path/../libs"
+            fi
+          fi
+
+          # Fail CI if sdl2-compat is bundled without libSDL3.dylib or any Homebrew path leaks
+          if strings "$APP/Contents/libs/libSDL2"*.dylib 2>/dev/null | grep -q "libSDL3.dylib"; then
+            test -f "$APP/Contents/libs/libSDL3.dylib"
+          fi
+          if otool -L "$APP/Contents/MacOS/OunceDVR" "$APP/Contents/libs/"*.dylib | grep -E '/opt/homebrew|/usr/local'; then
+            echo "ERROR: Unrelocated Homebrew/local dylib reference found!" >&2
+            exit 1
+          fi
+
           if [ -d "$APP/Contents/MacOS/licenses" ]; then
             mv "$APP/Contents/MacOS/licenses" client/build/dist/licenses
           fi
+
+          # codesign --deep skips custom Contents/libs/, so sign every dylib explicitly
+          # before signing the outer .app bundle (required on Apple Silicon arm64).
+          for f in "$APP/Contents/libs/"*.dylib; do
+            codesign --force --sign - "$f"
+            codesign --verify --strict "$f"
+          done
           codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
 
       - name: Package zip
         run: |

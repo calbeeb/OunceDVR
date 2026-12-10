@@ -271,8 +271,10 @@ fail:
     return rc;
 }
 
-static size_t s2_audio_read_pcm(S2AudioSession* s, u8* out_pcm, u32 max_frames, bool* out_err) {
-    if (out_err) *out_err = false;
+static size_t s2_audio_read_pcm(S2AudioSession* s, u8* out_pcm, u32 max_frames,
+                                bool* out_err, bool* out_idle) {
+    if (out_err)  *out_err  = false;
+    if (out_idle) *out_idle = false;
     if (!s->started || !s->ring_base) return 0;
 
     armDCacheFlush(s->ring_base + 0x1000, 0x40);
@@ -285,7 +287,10 @@ static size_t s2_audio_read_pcm(S2AudioSession* s, u8* out_pcm, u32 max_frames, 
         if (out_err) *out_err = true;
         return 0;
     }
-    if (idle_flag & 1u) return 0;
+    if (idle_flag & 1u) {
+        if (out_idle) *out_idle = true;
+        return 0;
+    }
 
     u32 avail = (write_idx >= read_idx) ? (write_idx - read_idx) : (write_idx + s->ring_slots - read_idx);
     if (avail == 0u) return 0;

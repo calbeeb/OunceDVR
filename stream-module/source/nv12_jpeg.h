@@ -233,106 +233,121 @@ static inline int nv12_bitlen(int v) {
 #define AAN_MUL(x, c) (((x) * (c) + 2048) >> 12)
 
 #if NV12_JPEG_USE_NEON
-static inline int32x4_t neon_aan_mul(int32x4_t x, int32_t c) {
-    return vshrq_n_s32(vaddq_s32(vmulq_n_s32(x, c), vdupq_n_s32(2048)), 12);
+// 16-bit NEON AAN FDCT (Q15 fixed-point via vqrdmulhq_s16).
+// For 8-bit centered pixels in [-128..129], worst-case Pass 1 output is <= 1297 and
+// worst-case Pass 2 intermediate/output is <= 13041 (< 32767 int16_t max, >2.5x headroom).
+static inline int16x8_t neon_aan_mul16(int16x8_t x, int16_t c_q15) {
+    return vqrdmulhq_s16(x, vdupq_n_s16(c_q15));
 }
 
-static inline void neon_aan_1d_4(int32x4_t* r0, int32x4_t* r1, int32x4_t* r2, int32x4_t* r3,
-                                 int32x4_t* r4, int32x4_t* r5, int32x4_t* r6, int32x4_t* r7) {
-    int32x4_t t0 = vaddq_s32(*r0, *r7);
-    int32x4_t t7 = vsubq_s32(*r0, *r7);
-    int32x4_t t1 = vaddq_s32(*r1, *r6);
-    int32x4_t t6 = vsubq_s32(*r1, *r6);
-    int32x4_t t2 = vaddq_s32(*r2, *r5);
-    int32x4_t t5 = vsubq_s32(*r2, *r5);
-    int32x4_t t3 = vaddq_s32(*r3, *r4);
-    int32x4_t t4 = vsubq_s32(*r3, *r4);
+static inline void neon_aan_1d_8(int16x8_t* r0, int16x8_t* r1, int16x8_t* r2, int16x8_t* r3,
+                                 int16x8_t* r4, int16x8_t* r5, int16x8_t* r6, int16x8_t* r7) {
+    int16x8_t t0 = vaddq_s16(*r0, *r7);
+    int16x8_t t7 = vsubq_s16(*r0, *r7);
+    int16x8_t t1 = vaddq_s16(*r1, *r6);
+    int16x8_t t6 = vsubq_s16(*r1, *r6);
+    int16x8_t t2 = vaddq_s16(*r2, *r5);
+    int16x8_t t5 = vsubq_s16(*r2, *r5);
+    int16x8_t t3 = vaddq_s16(*r3, *r4);
+    int16x8_t t4 = vsubq_s16(*r3, *r4);
 
-    int32x4_t t10 = vaddq_s32(t0, t3);
-    int32x4_t t13 = vsubq_s32(t0, t3);
-    int32x4_t t11 = vaddq_s32(t1, t2);
-    int32x4_t t12 = vsubq_s32(t1, t2);
+    int16x8_t t10 = vaddq_s16(t0, t3);
+    int16x8_t t13 = vsubq_s16(t0, t3);
+    int16x8_t t11 = vaddq_s16(t1, t2);
+    int16x8_t t12 = vsubq_s16(t1, t2);
 
-    *r0 = vaddq_s32(t10, t11);
-    *r4 = vsubq_s32(t10, t11);
+    *r0 = vaddq_s16(t10, t11);
+    *r4 = vsubq_s16(t10, t11);
 
-    int32x4_t z1 = neon_aan_mul(vaddq_s32(t12, t13), 2896);
-    *r2 = vaddq_s32(t13, z1);
-    *r6 = vsubq_s32(t13, z1);
+    // c1 = 0.707106781 -> 23170 / 32768
+    int16x8_t z1 = neon_aan_mul16(vaddq_s16(t12, t13), 23170);
+    *r2 = vaddq_s16(t13, z1);
+    *r6 = vsubq_s16(t13, z1);
 
-    int32x4_t s10 = vaddq_s32(t4, t5);
-    int32x4_t s11 = vaddq_s32(t5, t6);
-    int32x4_t s12 = vaddq_s32(t6, t7);
+    int16x8_t s10 = vaddq_s16(t4, t5);
+    int16x8_t s11 = vaddq_s16(t5, t6);
+    int16x8_t s12 = vaddq_s16(t6, t7);
 
-    int32x4_t z5 = neon_aan_mul(vsubq_s32(s10, s12), 1567);
-    int32x4_t z2 = vaddq_s32(neon_aan_mul(s10, 2217), z5);
-    int32x4_t z4 = vaddq_s32(neon_aan_mul(s12, 5352), z5);
-    int32x4_t z3 = neon_aan_mul(s11, 2896);
+    // c2 = 0.382683432 -> 12540 / 32768
+    // c3 = 0.541196100 -> 17734 / 32768
+    // c4 = 1.306562965 -> 1 + 10045 / 32768
+    int16x8_t z5 = neon_aan_mul16(vsubq_s16(s10, s12), 12540);
+    int16x8_t z2 = vaddq_s16(neon_aan_mul16(s10, 17734), z5);
+    int16x8_t z4 = vaddq_s16(vaddq_s16(s12, neon_aan_mul16(s12, 10045)), z5);
+    int16x8_t z3 = neon_aan_mul16(s11, 23170);
 
-    int32x4_t z11 = vaddq_s32(t7, z3);
-    int32x4_t z13 = vsubq_s32(t7, z3);
+    int16x8_t z11 = vaddq_s16(t7, z3);
+    int16x8_t z13 = vsubq_s16(t7, z3);
 
-    *r5 = vaddq_s32(z13, z2);
-    *r3 = vsubq_s32(z13, z2);
-    *r1 = vaddq_s32(z11, z4);
-    *r7 = vsubq_s32(z11, z4);
+    *r5 = vaddq_s16(z13, z2);
+    *r3 = vsubq_s16(z13, z2);
+    *r1 = vaddq_s16(z11, z4);
+    *r7 = vsubq_s16(z11, z4);
 }
 
-static inline void neon_transpose_4x4(int32x4_t* a, int32x4_t* b, int32x4_t* c, int32x4_t* d) {
-    int32x4x2_t t01 = vtrnq_s32(*a, *b);
-    int32x4x2_t t23 = vtrnq_s32(*c, *d);
-    *a = vcombine_s32(vget_low_s32(t01.val[0]), vget_low_s32(t23.val[0]));
-    *b = vcombine_s32(vget_low_s32(t01.val[1]), vget_low_s32(t23.val[1]));
-    *c = vcombine_s32(vget_high_s32(t01.val[0]), vget_high_s32(t23.val[0]));
-    *d = vcombine_s32(vget_high_s32(t01.val[1]), vget_high_s32(t23.val[1]));
+static inline void neon_transpose_8x8_s16(int16x8_t* r0, int16x8_t* r1, int16x8_t* r2, int16x8_t* r3,
+                                          int16x8_t* r4, int16x8_t* r5, int16x8_t* r6, int16x8_t* r7) {
+    int16x8x2_t t01 = vtrnq_s16(*r0, *r1);
+    int16x8x2_t t23 = vtrnq_s16(*r2, *r3);
+    int16x8x2_t t45 = vtrnq_s16(*r4, *r5);
+    int16x8x2_t t67 = vtrnq_s16(*r6, *r7);
+
+    int32x4x2_t u0 = vtrnq_s32(vreinterpretq_s32_s16(t01.val[0]), vreinterpretq_s32_s16(t23.val[0]));
+    int32x4x2_t u1 = vtrnq_s32(vreinterpretq_s32_s16(t01.val[1]), vreinterpretq_s32_s16(t23.val[1]));
+    int32x4x2_t u2 = vtrnq_s32(vreinterpretq_s32_s16(t45.val[0]), vreinterpretq_s32_s16(t67.val[0]));
+    int32x4x2_t u3 = vtrnq_s32(vreinterpretq_s32_s16(t45.val[1]), vreinterpretq_s32_s16(t67.val[1]));
+
+    int16x8_t u0_0 = vreinterpretq_s16_s32(u0.val[0]);
+    int16x8_t u0_1 = vreinterpretq_s16_s32(u0.val[1]);
+    int16x8_t u1_0 = vreinterpretq_s16_s32(u1.val[0]);
+    int16x8_t u1_1 = vreinterpretq_s16_s32(u1.val[1]);
+    int16x8_t u2_0 = vreinterpretq_s16_s32(u2.val[0]);
+    int16x8_t u2_1 = vreinterpretq_s16_s32(u2.val[1]);
+    int16x8_t u3_0 = vreinterpretq_s16_s32(u3.val[0]);
+    int16x8_t u3_1 = vreinterpretq_s16_s32(u3.val[1]);
+
+    *r0 = vcombine_s16(vget_low_s16(u0_0),  vget_low_s16(u2_0));
+    *r1 = vcombine_s16(vget_low_s16(u1_0),  vget_low_s16(u3_0));
+    *r2 = vcombine_s16(vget_low_s16(u0_1),  vget_low_s16(u2_1));
+    *r3 = vcombine_s16(vget_low_s16(u1_1),  vget_low_s16(u3_1));
+    *r4 = vcombine_s16(vget_high_s16(u0_0), vget_high_s16(u2_0));
+    *r5 = vcombine_s16(vget_high_s16(u1_0), vget_high_s16(u3_0));
+    *r6 = vcombine_s16(vget_high_s16(u0_1), vget_high_s16(u2_1));
+    *r7 = vcombine_s16(vget_high_s16(u1_1), vget_high_s16(u3_1));
 }
 
-static inline int32x4_t neon_quant4(int32x4_t v, int32x4_t rcp) {
+static inline int32x4_t neon_quant4_2x(int32x4_t v, int32x4_t rcp) {
     uint32x4_t neg = vcltq_s32(v, vdupq_n_s32(0));
     int32x4_t mag  = vabsq_s32(v);
-    int32x4_t qv   = vshrq_n_s32(vaddq_s32(vmulq_s32(mag, rcp), vdupq_n_s32(16384)), 15);
+    int32x4_t qv   = vshrq_n_s32(vaddq_s32(vmulq_s32(mag, rcp), vdupq_n_s32(32768)), 16);
     return vbslq_s32(neg, vnegq_s32(qv), qv);
 }
 
-static void nv12_fdct_quant_8x8(int32_t b[64], const int32_t q_rcp[64], int32_t q[64]) {
-    int32x4_t l[8], h[8];
+static void nv12_fdct_quant_8x8(const int16_t b[64], const int32_t q_rcp[64], int32_t q[64]) {
+    // 2x prescale (<< 1) adds 1 extra fractional bit through both 1D AAN passes.
+    // Exact global supremum across all 8-bit centered blocks in [-128..129] is 25981.23 (< 32767).
+    int16x8_t r[8];
     for (int i = 0; i < 8; i++) {
-        l[i] = vld1q_s32(&b[i * 8 + 0]);
-        h[i] = vld1q_s32(&b[i * 8 + 4]);
-    }
-    neon_aan_1d_4(&l[0], &l[1], &l[2], &l[3], &l[4], &l[5], &l[6], &l[7]);
-    neon_aan_1d_4(&h[0], &h[1], &h[2], &h[3], &h[4], &h[5], &h[6], &h[7]);
-
-    neon_transpose_4x4(&l[0], &l[1], &l[2], &l[3]);
-    neon_transpose_4x4(&l[4], &l[5], &l[6], &l[7]);
-    neon_transpose_4x4(&h[0], &h[1], &h[2], &h[3]);
-    neon_transpose_4x4(&h[4], &h[5], &h[6], &h[7]);
-    for (int i = 0; i < 4; i++) {
-        int32x4_t tmp = l[4 + i];
-        l[4 + i] = h[i];
-        h[i] = tmp;
+        r[i] = vshlq_n_s16(vld1q_s16(&b[i * 8]), 1);
     }
 
-    neon_aan_1d_4(&l[0], &l[1], &l[2], &l[3], &l[4], &l[5], &l[6], &l[7]);
-    neon_aan_1d_4(&h[0], &h[1], &h[2], &h[3], &h[4], &h[5], &h[6], &h[7]);
+    neon_aan_1d_8(&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]);
+    neon_transpose_8x8_s16(&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]);
 
-    neon_transpose_4x4(&l[0], &l[1], &l[2], &l[3]);
-    neon_transpose_4x4(&l[4], &l[5], &l[6], &l[7]);
-    neon_transpose_4x4(&h[0], &h[1], &h[2], &h[3]);
-    neon_transpose_4x4(&h[4], &h[5], &h[6], &h[7]);
-    for (int i = 0; i < 4; i++) {
-        int32x4_t tmp = l[4 + i];
-        l[4 + i] = h[i];
-        h[i] = tmp;
-    }
+    neon_aan_1d_8(&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]);
+    neon_transpose_8x8_s16(&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]);
 
     for (int i = 0; i < 8; i++) {
-        vst1q_s32(&q[i * 8 + 0], neon_quant4(l[i], vld1q_s32(&q_rcp[i * 8 + 0])));
-        vst1q_s32(&q[i * 8 + 4], neon_quant4(h[i], vld1q_s32(&q_rcp[i * 8 + 4])));
+        int32x4_t lo = vmovl_s16(vget_low_s16(r[i]));
+        int32x4_t hi = vmovl_s16(vget_high_s16(r[i]));
+        vst1q_s32(&q[i * 8 + 0], neon_quant4_2x(lo, vld1q_s32(&q_rcp[i * 8 + 0])));
+        vst1q_s32(&q[i * 8 + 4], neon_quant4_2x(hi, vld1q_s32(&q_rcp[i * 8 + 4])));
     }
 }
 #else
-static void nv12_fdct_quant_8x8(int32_t b[64], const int32_t q_rcp[64], int32_t q[64]) {
+static void nv12_fdct_quant_8x8(const int16_t b_in[64], const int32_t q_rcp[64], int32_t q[64]) {
+    int32_t b[64];
+    for (int i = 0; i < 64; i++) b[i] = (int32_t)b_in[i];
     for (int i = 0; i < 64; i += 8) {
         int32_t t0 = b[i+0] + b[i+7], t7 = b[i+0] - b[i+7];
         int32_t t1 = b[i+1] + b[i+6], t6 = b[i+1] - b[i+6];
@@ -380,7 +395,7 @@ static void nv12_fdct_quant_8x8(int32_t b[64], const int32_t q_rcp[64], int32_t 
 }
 #endif
 
-static void nv12_encode_block(Nv12BitWriter* bw, int32_t blk[64], const int32_t q_rcp[64],
+static void nv12_encode_block(Nv12BitWriter* bw, const int16_t blk[64], const int32_t q_rcp[64],
                               const uint16_t* dc_code, const uint8_t* dc_len,
                               const uint16_t* ac_code, const uint8_t* ac_len,
                               int32_t* prev_dc) {
@@ -506,9 +521,9 @@ static size_t nv12_jpeg_encode_band(const Nv12JpegCtx* ctx,
                                     uint8_t* out_buf, size_t out_cap) {
     Nv12BitWriter bw = { out_buf, 0, out_cap, 0, 0, 0 };
     int32_t prev_y = 0, prev_u = 0, prev_v = 0;
-    int32_t blk_y[64] __attribute__((aligned(16)));
-    int32_t blk_u[64] __attribute__((aligned(16)));
-    int32_t blk_v[64] __attribute__((aligned(16)));
+    int16_t blk_y[64] __attribute__((aligned(16)));
+    int16_t blk_u[64] __attribute__((aligned(16)));
+    int16_t blk_v[64] __attribute__((aligned(16)));
     uint32_t uv_h = height >> 1;
 
     for (uint32_t mr = mcu_row_start; mr < mcu_row_end; mr++) {
@@ -524,21 +539,20 @@ static size_t nv12_jpeg_encode_band(const Nv12JpegCtx* ctx,
 #if NV12_JPEG_USE_NEON
                             uint8x8_t p8 = vld1_u8(row);
                             int16x8_t p16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(p8)), vdupq_n_s16(126));
-                            vst1q_s32(&blk_y[r * 8 + 0], vmovl_s16(vget_low_s16(p16)));
-                            vst1q_s32(&blk_y[r * 8 + 4], vmovl_s16(vget_high_s16(p16)));
+                            vst1q_s16(&blk_y[r * 8], p16);
 #else
-                            int32_t* dst = &blk_y[r * 8];
-                            for (uint32_t c = 0; c < 8u; c++) dst[c] = (int32_t)row[c] - 126;
+                            int16_t* dst = &blk_y[r * 8];
+                            for (uint32_t c = 0; c < 8u; c++) dst[c] = (int16_t)((int32_t)row[c] - 126);
 #endif
                             row += y_stride;
                         }
                     } else {
                         for (uint32_t r = 0; r < 8u; r++) {
                             uint32_t yy = (y0 + r < height) ? (y0 + r) : (height - 1u);
-                            int32_t* dst = &blk_y[r * 8];
+                            int16_t* dst = &blk_y[r * 8];
                             for (uint32_t c = 0; c < 8u; c++) {
                                 uint32_t xx = (x0 + c < width) ? (x0 + c) : (width - 1u);
-                                dst[c] = (int32_t)y_plane[(size_t)yy * y_stride + xx] - 126;
+                                dst[c] = (int16_t)((int32_t)y_plane[(size_t)yy * y_stride + xx] - 126);
                             }
                         }
                     }
@@ -557,16 +571,14 @@ static size_t nv12_jpeg_encode_band(const Nv12JpegCtx* ctx,
                     uint8x8x2_t uv8 = vld2_u8(uvr);
                     int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[0])), vdupq_n_s16(128));
                     int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[1])), vdupq_n_s16(128));
-                    vst1q_s32(&blk_u[r * 8 + 0], vmovl_s16(vget_low_s16(u16)));
-                    vst1q_s32(&blk_u[r * 8 + 4], vmovl_s16(vget_high_s16(u16)));
-                    vst1q_s32(&blk_v[r * 8 + 0], vmovl_s16(vget_low_s16(v16)));
-                    vst1q_s32(&blk_v[r * 8 + 4], vmovl_s16(vget_high_s16(v16)));
+                    vst1q_s16(&blk_u[r * 8], u16);
+                    vst1q_s16(&blk_v[r * 8], v16);
 #else
-                    int32_t* du = &blk_u[r * 8];
-                    int32_t* dv = &blk_v[r * 8];
+                    int16_t* du = &blk_u[r * 8];
+                    int16_t* dv = &blk_v[r * 8];
                     for (uint32_t c = 0; c < 8u; c++) {
-                        du[c] = (int32_t)uvr[c * 2 + 0] - 128;
-                        dv[c] = (int32_t)uvr[c * 2 + 1] - 128;
+                        du[c] = (int16_t)((int32_t)uvr[c * 2 + 0] - 128);
+                        dv[c] = (int16_t)((int32_t)uvr[c * 2 + 1] - 128);
                     }
 #endif
                     uvr += uv_stride;
@@ -574,12 +586,12 @@ static size_t nv12_jpeg_encode_band(const Nv12JpegCtx* ctx,
             } else {
                 for (uint32_t r = 0; r < 8u; r++) {
                     uint32_t cy = (cy0 + r < uv_h) ? (cy0 + r) : (uv_h - 1u);
-                    int32_t* du = &blk_u[r * 8];
-                    int32_t* dv = &blk_v[r * 8];
+                    int16_t* du = &blk_u[r * 8];
+                    int16_t* dv = &blk_v[r * 8];
                     for (uint32_t c = 0; c < 8u; c++) {
                         uint32_t xx = (cx0 + c * 2u < width) ? (cx0 + c * 2u) : (width - 2u);
-                        du[c] = (int32_t)uv_plane[(size_t)cy * uv_stride + xx + 0] - 128;
-                        dv[c] = (int32_t)uv_plane[(size_t)cy * uv_stride + xx + 1] - 128;
+                        du[c] = (int16_t)((int32_t)uv_plane[(size_t)cy * uv_stride + xx + 0] - 128);
+                        dv[c] = (int16_t)((int32_t)uv_plane[(size_t)cy * uv_stride + xx + 1] - 128);
                     }
                 }
             }

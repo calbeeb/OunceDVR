@@ -2014,7 +2014,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
                 u32 desired_bitrate = active_bitrate;
                 if (bitrate_scaled_high_fps && last_measured_fps > 70ULL) {
                     u64 scaled = ((u64)active_bitrate * 60ULL) / last_measured_fps;
-                    if (scaled < 2000000ULL) scaled = 2000000ULL;
+                    if (scaled < 1000000ULL) scaled = 1000000ULL;
                     if (scaled > (u64)active_bitrate) scaled = (u64)active_bitrate;
                     desired_bitrate = (u32)scaled;
                 }
@@ -2223,7 +2223,7 @@ static Sw1SessionExit stream_sw1_h264_session(Handle gsv1_user, const char* hand
                 u32 desired_bitrate = cur_enc_bitrate;
                 if (measured_fps > 70ULL) {
                     u64 scaled = ((u64)active_bitrate * 60ULL) / measured_fps;
-                    if (scaled < 2000000ULL) scaled = 2000000ULL;
+                    if (scaled < 1000000ULL) scaled = 1000000ULL;
                     if (scaled > (u64)active_bitrate) scaled = (u64)active_bitrate;
                     desired_bitrate = (u32)scaled;
                     bitrate_scaled_high_fps = true;

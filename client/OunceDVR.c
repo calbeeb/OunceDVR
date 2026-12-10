@@ -80,6 +80,7 @@ typedef int sock_t;
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,10 +174,71 @@ static void set_sock_timeouts_ms(sock_t fd, int timeout_ms) {
 #endif
 }
 
-static sock_t open_tcp_client(const char* host, uint16_t port, int rcvbuf_bytes, SDL_atomic_t* running) {
-    if (!host || host[0] == '\0' || port == 0u) return INVALID_SOCK;
-    char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+static SDL_atomic_t g_dns_inflight;
+
+static bool dns_inflight_try_acquire(void) {
+    for (;;) {
+        int cur = SDL_AtomicGet(&g_dns_inflight);
+        if (cur >= 4) return false;
+        if (SDL_AtomicCAS(&g_dns_inflight, cur, cur + 1)) return true;
+    }
+}
+
+typedef struct {
+    SDL_mutex*       mtx;
+    SDL_cond*        cv;
+    char             host[128];
+    char             port_str[16];
+    struct addrinfo* res;
+    int              rc;
+    bool             done;
+    bool             abandoned;
+} AsyncResolveReq;
+
+static void async_resolve_free(AsyncResolveReq* req) {
+    if (!req) return;
+    if (req->res) freeaddrinfo(req->res);
+    if (req->cv)  SDL_DestroyCond(req->cv);
+    if (req->mtx) SDL_DestroyMutex(req->mtx);
+    free(req);
+}
+
+static int SDLCALL async_resolve_thread(void* varg) {
+    AsyncResolveReq* req = (AsyncResolveReq*)varg;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    struct addrinfo* out = NULL;
+    int rc = getaddrinfo(req->host, req->port_str, &hints, &out);
+
+    SDL_LockMutex(req->mtx);
+    req->res  = out;
+    req->rc   = rc;
+    req->done = true;
+    bool destroy_now = req->abandoned;
+    SDL_CondSignal(req->cv);
+    SDL_UnlockMutex(req->mtx);
+
+    if (destroy_now) {
+        async_resolve_free(req);
+    }
+    SDL_AtomicAdd(&g_dns_inflight, -1);
+    return 0;
+}
+
+static struct addrinfo* resolve_host_interruptible(const char* host, const char* port_str, SDL_atomic_t* running) {
+    char clean_host[128];
+    size_t hlen = strlen(host);
+    if (hlen >= 3u && host[0] == '[' && host[hlen - 1u] == ']') {
+        size_t inner = hlen - 2u;
+        if (inner >= sizeof(clean_host)) inner = sizeof(clean_host) - 1u;
+        memcpy(clean_host, host + 1, inner);
+        clean_host[inner] = '\0';
+    } else {
+        snprintf(clean_host, sizeof(clean_host), "%.127s", host);
+    }
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -185,15 +247,61 @@ static sock_t open_tcp_client(const char* host, uint16_t port, int rcvbuf_bytes,
     hints.ai_protocol = IPPROTO_TCP;
     hints.ai_flags    = AI_NUMERICHOST;
 
-    /* Try AI_NUMERICHOST first so numeric IP literals never block on DNS during reconnect/stop */
+    /* Fast path: numeric IPv4/IPv6 literals never block on DNS/mDNS */
     struct addrinfo* res = NULL;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
-        if (SDL_AtomicGet(running) == 0) return INVALID_SOCK;
-        hints.ai_flags = 0;
-        if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
-            return INVALID_SOCK;
-        }
+    if (getaddrinfo(clean_host, port_str, &hints, &res) == 0 && res) {
+        return res;
     }
+    if (SDL_AtomicGet(running) == 0) return NULL;
+    if (!dns_inflight_try_acquire()) return NULL;
+
+    AsyncResolveReq* req = (AsyncResolveReq*)calloc(1u, sizeof(*req));
+    if (!req) {
+        SDL_AtomicAdd(&g_dns_inflight, -1);
+        return NULL;
+    }
+    req->mtx = SDL_CreateMutex();
+    req->cv  = SDL_CreateCond();
+    if (!req->mtx || !req->cv) {
+        async_resolve_free(req);
+        SDL_AtomicAdd(&g_dns_inflight, -1);
+        return NULL;
+    }
+    snprintf(req->host, sizeof(req->host), "%.127s", clean_host);
+    snprintf(req->port_str, sizeof(req->port_str), "%.15s", port_str);
+
+    SDL_Thread* thr = SDL_CreateThread(async_resolve_thread, "s2_dns", req);
+    if (!thr) {
+        async_resolve_free(req);
+        SDL_AtomicAdd(&g_dns_inflight, -1);
+        return NULL;
+    }
+    SDL_DetachThread(thr);
+
+    /* Wait up to 4000 ms in 100 ms slices so Disconnect/Quit is instant even on slow .local mDNS */
+    SDL_LockMutex(req->mtx);
+    for (int slice = 0; slice < 40 && !req->done && SDL_AtomicGet(running) != 0; slice++) {
+        SDL_CondWaitTimeout(req->cv, req->mtx, 100u);
+    }
+    if (req->done) {
+        res = (req->rc == 0) ? req->res : NULL;
+        if (res) req->res = NULL;
+        SDL_UnlockMutex(req->mtx);
+        async_resolve_free(req);
+        return res;
+    }
+    req->abandoned = true;
+    SDL_UnlockMutex(req->mtx);
+    return NULL;
+}
+
+static sock_t open_tcp_client(const char* host, uint16_t port, int rcvbuf_bytes, SDL_atomic_t* running) {
+    if (!host || host[0] == '\0' || port == 0u) return INVALID_SOCK;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    struct addrinfo* res = resolve_host_interruptible(host, port_str, running);
+    if (!res) return INVALID_SOCK;
 
     sock_t connected_fd = INVALID_SOCK;
     for (struct addrinfo* rp = res; rp != NULL && SDL_AtomicGet(running) != 0; rp = rp->ai_next) {
@@ -397,6 +505,7 @@ typedef struct {
     bool              usb_mode;
     SDL_atomic_t      muted;
     SDL_atomic_t      volume_pct;
+    SDL_atomic_t      dev_open;
     SDL_AudioDeviceID dev;
 } AudioState;
 
@@ -532,7 +641,7 @@ static void SDLCALL audio_sdl_callback(void* userdata, Uint8* stream, int len) {
 
 static void audio_push_pcm(AudioState* a, const uint8_t* pcm, uint32_t len) {
     uint32_t aligned = len & ~3u;
-    if (!a || !a->mtx || aligned < 4u || a->dev == 0) return;
+    if (!a || !a->mtx || aligned < 4u || SDL_AtomicGet(&a->dev_open) == 0) return;
     SDL_LockMutex(a->mtx);
     uint32_t min_keep    = (a->cb_bytes > 0u) ? (a->cb_bytes * 2u) : (AUDIO_BLOCK_BYTES * 2u);
     uint32_t keep_target = a->usb_mode ? ((AUDIO_BLOCK_BYTES * 3u) / 2u) : (AUDIO_BLOCK_BYTES * 3u); /* 30 ms / 60 ms */
@@ -563,6 +672,37 @@ static void audio_push_pcm(AudioState* a, const uint8_t* pcm, uint32_t len) {
     SDL_UnlockMutex(a->mtx);
 }
 
+static bool audio_reopen_default(AudioState* a, bool muted, int volume_pct) {
+    if (!a || !a->mtx) return false;
+    if (a->dev != 0) {
+        SDL_AudioDeviceID old_dev = a->dev;
+        a->dev = 0;
+        SDL_AtomicSet(&a->dev_open, 0);
+        SDL_CloseAudioDevice(old_dev);
+    }
+    audio_flush_ring(a);
+    SDL_AudioSpec want, have;
+    memset(&want, 0, sizeof(want));
+    want.freq     = 48000;
+    want.format   = AUDIO_S16LSB;
+    want.channels = 2;
+    want.samples  = 512;
+    want.callback = audio_sdl_callback;
+    want.userdata = a;
+    SDL_AudioDeviceID nd = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (nd == 0) {
+        return false;
+    }
+    SDL_LockMutex(a->mtx);
+    a->cb_bytes = (have.size > 0u) ? (uint32_t)have.size : 2048u;
+    a->last_vol = muted ? 0 : volume_pct;
+    SDL_UnlockMutex(a->mtx);
+    a->dev = nd;
+    SDL_AtomicSet(&a->dev_open, 1);
+    SDL_PauseAudioDevice(nd, 0);
+    return true;
+}
+
 /* --- Shared Video Frame Store + Structured Telemetry --- */
 
 typedef enum {
@@ -587,9 +727,20 @@ typedef struct {
     char      title[160];
 } TelemetrySnap;
 
+typedef enum {
+    FRAME_FMT_NONE = 0,
+    FRAME_FMT_BGRA = 1,
+    FRAME_FMT_IYUV = 2
+} FramePixFmt;
+
 typedef struct {
     SDL_mutex*   mtx;
+    FramePixFmt  fmt;
     uint8_t*     bgra;
+    int          bgra_w;
+    int          bgra_h;
+    uint8_t*     yuv;
+    size_t       yuv_cap;
     int          width;
     int          height;
     uint64_t     seq;
@@ -643,6 +794,12 @@ static void framestore_reset_telemetry(FrameStore* fs, bool is_usb) {
     SDL_LockMutex(fs->mtx);
     free(fs->bgra);
     fs->bgra          = NULL;
+    fs->bgra_w        = 0;
+    fs->bgra_h        = 0;
+    free(fs->yuv);
+    fs->yuv           = NULL;
+    fs->yuv_cap       = 0u;
+    fs->fmt           = FRAME_FMT_NONE;
     fs->width         = 0;
     fs->height        = 0;
     fs->conn_state          = CONN_DISCONNECTED;
@@ -663,13 +820,13 @@ static void framestore_reset_telemetry(FrameStore* fs, bool is_usb) {
 
 static void framestore_ensure(FrameStore* fs, int w, int h) {
     if (w <= 0 || h <= 0 || w > MAX_FRAME_DIM || h > MAX_FRAME_DIM) return;
-    if (fs->bgra && fs->width == w && fs->height == h) return;
+    if (fs->bgra && fs->bgra_w == w && fs->bgra_h == h) return;
     uint8_t* nb = (uint8_t*)calloc((size_t)w * (size_t)h * 4u, 1u);
     if (!nb) return;
     free(fs->bgra);
     fs->bgra   = nb;
-    fs->width  = w;
-    fs->height = h;
+    fs->bgra_w = w;
+    fs->bgra_h = h;
 }
 
 static void framestore_publish(FrameStore* fs, const uint8_t* bgra, int w, int h,
@@ -677,8 +834,44 @@ static void framestore_publish(FrameStore* fs, const uint8_t* bgra, int w, int h
                                double fps, double mbps, const char* title) {
     SDL_LockMutex(fs->mtx);
     framestore_ensure(fs, w, h);
-    if (fs->bgra && bgra && fs->width == w && fs->height == h) {
+    if (fs->bgra && bgra && fs->bgra_w == w && fs->bgra_h == h) {
         memcpy(fs->bgra, bgra, (size_t)w * (size_t)h * 4u);
+        fs->fmt    = FRAME_FMT_BGRA;
+        fs->width  = w;
+        fs->height = h;
+        fs->seq++;
+    }
+    fs->conn_state   = CONN_CONNECTED;
+    fs->is_usb       = is_usb;
+    fs->active_codec = codec;
+    fs->stream_w     = w;
+    fs->stream_h     = h;
+    if (update_stats) {
+        fs->fps  = fps;
+        fs->mbps = mbps;
+    }
+    fs->status_msg[0] = '\0';
+    if (title) {
+        snprintf(fs->title, sizeof(fs->title), "%.159s", title);
+    }
+    SDL_UnlockMutex(fs->mtx);
+    framestore_signal_wakeup(fs);
+}
+
+static void framestore_publish_iyuv(FrameStore* fs, uint8_t** yuv_buf, size_t* yuv_cap,
+                                    int w, int h, uint16_t codec, bool is_usb,
+                                    bool update_stats, double fps, double mbps, const char* title) {
+    SDL_LockMutex(fs->mtx);
+    if (yuv_buf && *yuv_buf && yuv_cap && w > 0 && h > 0) {
+        uint8_t* old_yuv = fs->yuv;
+        size_t   old_cap = fs->yuv_cap;
+        fs->yuv     = *yuv_buf;
+        fs->yuv_cap = *yuv_cap;
+        *yuv_buf    = old_yuv;
+        *yuv_cap    = old_cap;
+        fs->fmt     = FRAME_FMT_IYUV;
+        fs->width   = w;
+        fs->height  = h;
         fs->seq++;
     }
     fs->conn_state   = CONN_CONNECTED;
@@ -840,6 +1033,58 @@ static bool ffdec_frame_to_bgra(FfDecoder* d, uint8_t* dst_bgra, int dst_stride,
     uint8_t* dst_planes[4] = { dst_bgra, NULL, NULL, NULL };
     int      dst_lines[4]  = { dst_stride, 0, 0, 0 };
     sws_scale(sws, (const uint8_t* const*)f->data, f->linesize, 0, f->height, dst_planes, dst_lines);
+    return true;
+}
+
+static bool ffdec_frame_copy_iyuv(const AVFrame* f, uint8_t** dst_buf, size_t* dst_cap) {
+    if (!f || !dst_buf || !dst_cap) return false;
+    int w = f->width;
+    int h = f->height;
+    if (w <= 0 || h <= 0 || w > MAX_FRAME_DIM || h > MAX_FRAME_DIM || (w & 1) != 0 || (h & 1) != 0) {
+        return false;
+    }
+    enum AVPixelFormat norm_fmt = normalize_pix_fmt((enum AVPixelFormat)f->format);
+    if (norm_fmt != AV_PIX_FMT_YUV420P) return false;
+    if (!f->data[0] || !f->data[1] || !f->data[2]) return false;
+
+    int uv_w = w / 2;
+    int uv_h = h / 2;
+    size_t y_sz  = (size_t)w * (size_t)h;
+    size_t uv_sz = (size_t)uv_w * (size_t)uv_h;
+    size_t need  = y_sz + uv_sz * 2u;
+    if (need > *dst_cap) {
+        uint8_t* nb = (uint8_t*)malloc(need);
+        if (!nb) return false;
+        free(*dst_buf);
+        *dst_buf = nb;
+        *dst_cap = need;
+    }
+
+    uint8_t* yp = *dst_buf;
+    uint8_t* up = yp + y_sz;
+    uint8_t* vp = up + uv_sz;
+
+    if (f->linesize[0] == w) {
+        memcpy(yp, f->data[0], y_sz);
+    } else {
+        for (int row = 0; row < h; row++) {
+            memcpy(yp + (size_t)row * (size_t)w, f->data[0] + (ptrdiff_t)row * (ptrdiff_t)f->linesize[0], (size_t)w);
+        }
+    }
+    if (f->linesize[1] == uv_w) {
+        memcpy(up, f->data[1], uv_sz);
+    } else {
+        for (int row = 0; row < uv_h; row++) {
+            memcpy(up + (size_t)row * (size_t)uv_w, f->data[1] + (ptrdiff_t)row * (ptrdiff_t)f->linesize[1], (size_t)uv_w);
+        }
+    }
+    if (f->linesize[2] == uv_w) {
+        memcpy(vp, f->data[2], uv_sz);
+    } else {
+        for (int row = 0; row < uv_h; row++) {
+            memcpy(vp + (size_t)row * (size_t)uv_w, f->data[2] + (ptrdiff_t)row * (ptrdiff_t)f->linesize[2], (size_t)uv_w);
+        }
+    }
     return true;
 }
 
@@ -1030,6 +1275,8 @@ typedef struct {
     uint8_t*    canvas;
     int         can_w;
     int         can_h;
+    uint8_t*    yuv_buf;
+    size_t      yuv_cap;
     uint8_t*    tile_tmp;
     size_t      tile_tmp_cap;
     uint16_t    last_codec;
@@ -1132,7 +1379,6 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
             }
         }
         if (!feed_only_csd) {
-            if (!ensure_canvas(&vs->canvas, &vs->can_w, &vs->can_h, w, h)) return false;
             if (vs->last_codec != CODEC_H264) {
                 vs->last_codec = CODEC_H264;
                 vs->codec_title_pending = true;
@@ -1162,13 +1408,16 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
             if (feed_only_csd) continue;
             int fw = vs->h264.frm->width;
             int fh = vs->h264.frm->height;
-            if (ensure_canvas(&vs->canvas, &vs->can_w, &vs->can_h, fw, fh) &&
-                ffdec_frame_to_bgra(&vs->h264, vs->canvas, vs->can_w * 4, true)) {
+            bool use_iyuv = ffdec_frame_copy_iyuv(vs->h264.frm, &vs->yuv_buf, &vs->yuv_cap);
+            bool ok_frame = use_iyuv ||
+                (ensure_canvas(&vs->canvas, &vs->can_w, &vs->can_h, fw, fh) &&
+                 ffdec_frame_to_bgra(&vs->h264, vs->canvas, vs->can_w * 4, true));
+            if (ok_frame) {
                 vs->frames++;
                 bool upd_stats = false;
                 double fps = 0.0, mbps = 0.0;
                 if (vs->codec_title_pending) {
-                    snprintf(title, sizeof(title), "%s [HW H.264] - %dx%d", pfx, vs->can_w, vs->can_h);
+                    snprintf(title, sizeof(title), "%s [HW H.264] - %dx%d", pfx, fw, fh);
                     set_title = title;
                     vs->codec_title_pending = false;
                 } else if (dt >= 1.0) {
@@ -1176,12 +1425,17 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
                     mbps = ((double)vs->bytes_acc * 8.0) / (dt * 1e6);
                     upd_stats = true;
                     snprintf(title, sizeof(title), "%s [HW H.264] - %dx%d @ %.1f FPS (%.1f Mbps)",
-                             pfx, vs->can_w, vs->can_h, fps, mbps);
+                             pfx, fw, fh, fps, mbps);
                     set_title = title;
                     vs->frames = 0; vs->bytes_acc = 0; vs->t0 = now; dt = 0.0;
                 }
-                framestore_publish(vs->store, vs->canvas, vs->can_w, vs->can_h,
-                                   CODEC_H264, vs->is_usb, upd_stats, fps, mbps, set_title);
+                if (use_iyuv) {
+                    framestore_publish_iyuv(vs->store, &vs->yuv_buf, &vs->yuv_cap, fw, fh,
+                                            CODEC_H264, vs->is_usb, upd_stats, fps, mbps, set_title);
+                } else {
+                    framestore_publish(vs->store, vs->canvas, vs->can_w, vs->can_h,
+                                       CODEC_H264, vs->is_usb, upd_stats, fps, mbps, set_title);
+                }
             }
         }
         return true;
@@ -1451,7 +1705,8 @@ static int SDLCALL video_thread_fn(void* varg) {
             int w = (int)(wh >> 16);
             int h = (int)(wh & 0xFFFFu);
 
-            if (magic != S2_MAGIC || plen == 0 || plen > 4u * 1024u * 1024u ||
+            if (magic != S2_MAGIC || codec < CODEC_MJPEG || codec > CODEC_DELTA_TILE ||
+                plen == 0 || plen > 4u * 1024u * 1024u ||
                 w <= 0 || h <= 0 || w > MAX_FRAME_DIM || h > MAX_FRAME_DIM) {
                 break;
             }
@@ -1478,6 +1733,7 @@ static int SDLCALL video_thread_fn(void* varg) {
     ffdec_close(&vs.mjpg);
     free(vs.tile_tmp);
     free(vs.canvas);
+    free(vs.yuv_buf);
     free(payload);
     return 0;
 }
@@ -1495,6 +1751,7 @@ typedef struct {
     bool                  audio_active;
     bool                  device_gone;
     bool                  timeout_disconnect;
+    bool                  io_error;
     int                   ctrl_res_retries;
     int                   ctrl_br_retries;
     CtrlState*            ctrl;
@@ -1593,6 +1850,7 @@ static int SDLCALL usb_decode_thread_fn(void* varg) {
     ffdec_close(&vs.mjpg);
     free(vs.tile_tmp);
     free(vs.canvas);
+    free(vs.yuv_buf);
     return 0;
 }
 
@@ -1732,6 +1990,7 @@ static bool usb_read_exact(UsbReader* r, uint8_t* dst, size_t need) {
             (void)libusb_clear_halt(r->dev, S2_USB_EP_IN);
             if (++timeout_streak >= 10) {
                 fprintf(stderr, "[USB] EP1_IN persistent STALL (rc=-9)\n");
+                r->io_error = true;
                 return false;
             }
             SDL_Delay(20);
@@ -1739,6 +1998,8 @@ static bool usb_read_exact(UsbReader* r, uint8_t* dst, size_t need) {
         } else {
             if (rc == LIBUSB_ERROR_NO_DEVICE) {
                 r->device_gone = true;
+            } else {
+                r->io_error = true;
             }
             fprintf(stderr, "[USB] EP1_IN err rc=%d (%s) xfer=%d\n",
                     rc, libusb_strerror((enum libusb_error)rc), xfer);
@@ -1829,11 +2090,15 @@ static int SDLCALL usb_thread_fn(void* varg) {
 
     uint8_t* pcm     = NULL;
     size_t   pcm_cap = 0;
+    int      usb_io_fail_streak = 0;
 
     while (SDL_AtomicGet(a->running) != 0) {
         int open_err = 0;
         libusb_device_handle* dev = usb_open_switch2(uctx, &open_err);
         if (!dev) {
+            if (open_err == LIBUSB_ERROR_NO_DEVICE) {
+                usb_io_fail_streak = 0;
+            }
             char hint[256];
             usb_format_error_hint(open_err, hint, sizeof(hint));
             ConnState st = (open_err == LIBUSB_ERROR_NO_DEVICE) ? CONN_CONNECTING : CONN_ERROR;
@@ -1873,8 +2138,15 @@ static int SDLCALL usb_thread_fn(void* varg) {
 
         (void)libusb_clear_halt(dev, S2_USB_EP_IN);
         (void)libusb_clear_halt(dev, S2_USB_EP_OUT);
-        uint32_t flags = (a->audio && a->audio->dev != 0) ? 3u : 1u;
-        if (!usb_send_ctrl_pkt(dev, S2_USB_CMD_START, flags, 1500u, NULL)) {
+        uint32_t flags = (a->audio && SDL_AtomicGet(&a->audio->dev_open) != 0) ? 3u : 1u;
+        bool strt_gone = false;
+        if (!usb_send_ctrl_pkt(dev, S2_USB_CMD_START, flags, 1500u, &strt_gone)) {
+            if (!strt_gone && ++usb_io_fail_streak >= 2) {
+                fprintf(stderr, "[USB] Consecutive STRT failures (%d); resetting USB device...\n",
+                        usb_io_fail_streak);
+                (void)libusb_reset_device(dev);
+                usb_io_fail_streak = 0;
+            }
             framestore_set_status(a->store, CONN_ERROR, true,
                                   "OunceDVR USB - Handshake failed",
                                   "USB STRT command timed out. Retrying...");
@@ -1930,7 +2202,8 @@ static int SDLCALL usb_thread_fn(void* varg) {
                             codec, hdr_flags, plen, w, h);
                     logged_first_v = true;
                 }
-                if (plen == 0 || plen > 4u * 1024u * 1024u ||
+                if (codec < CODEC_MJPEG || codec > CODEC_DELTA_TILE ||
+                    plen == 0 || plen > 4u * 1024u * 1024u ||
                     w <= 0 || h <= 0 || w > MAX_FRAME_DIM || h > MAX_FRAME_DIM) {
                     fprintf(stderr, "[USB] bad S2ST hdr: codec=%u plen=%u %dx%d\n", codec, plen, w, h);
                     break;
@@ -1979,9 +2252,22 @@ static int SDLCALL usb_thread_fn(void* varg) {
             }
         }
 
+        if (logged_first_v || logged_first_a) {
+            usb_io_fail_streak = 0;
+        }
         /* Skip STOP only when device is physically unplugged; send 200ms STOP on timeout/normal disconnect */
         if (!r.device_gone) {
             (void)usb_send_ctrl_pkt(dev, S2_USB_CMD_STOP, 0u, 200u, NULL);
+            if ((r.io_error || r.timeout_disconnect) && SDL_AtomicGet(a->running) != 0) {
+                if (++usb_io_fail_streak >= 2) {
+                    fprintf(stderr, "[USB] Consecutive I/O/timeout errors (%d); resetting USB device...\n",
+                            usb_io_fail_streak);
+                    (void)libusb_reset_device(dev);
+                    usb_io_fail_streak = 0;
+                }
+            }
+        } else {
+            usb_io_fail_streak = 0;
         }
         usb_vq_drain(&vq);
         audio_flush_ring(a->audio);
@@ -2103,7 +2389,7 @@ static bool session_start(StreamSession* sess, AudioState* audio, FrameStore* st
         snprintf(msg, sizeof(msg), "Connecting to %.96s:%u over Wi-Fi...", sess->host, sess->port);
         framestore_set_status(store, CONN_CONNECTING, false, ttl, msg);
         sess->vthr = SDL_CreateThread(video_thread_fn, "s2_video", &sess->vargs);
-        sess->athr = (audio->dev != 0) ? SDL_CreateThread(audio_thread_fn, "s2_audio", &sess->aargs) : NULL;
+        sess->athr = (SDL_AtomicGet(&audio->dev_open) != 0) ? SDL_CreateThread(audio_thread_fn, "s2_audio", &sess->aargs) : NULL;
         sess->cthr = (sess->ctrl.mtx && sess->ctrl.cv && sess->ctrl_port != 0u)
             ? SDL_CreateThread(ctrl_thread_fn, "s2_ctrl", &sess->ctrl) : NULL;
     }
@@ -2231,6 +2517,12 @@ static void config_load(AppConfig* cfg) {
     buf[rd] = '\0';
 
     char* line = buf;
+    if (rd >= 3u &&
+        (unsigned char)buf[0] == 0xEFu &&
+        (unsigned char)buf[1] == 0xBBu &&
+        (unsigned char)buf[2] == 0xBFu) {
+        line += 3;
+    }
     while (line && *line) {
         char* nl = strchr(line, '\n');
         if (nl) *nl = '\0';
@@ -2452,7 +2744,7 @@ static void textbox_focus(TextBox* tb, bool focus, const SDL_Rect* logical_rect)
 
 static bool is_valid_host_char(char c) {
     unsigned char uc = (unsigned char)c;
-    return isalnum(uc) || c == '.' || c == ':' || c == '-' || c == '_';
+    return isalnum(uc) || c == '.' || c == ':' || c == '-' || c == '_' || c == '%' || c == '[' || c == ']';
 }
 
 static void textbox_insert_str(TextBox* tb, const char* s) {
@@ -3715,6 +4007,9 @@ int main(int argc, char** argv) {
     if (cfg.fullscreen) {
         SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
     }
+#if SDL_VERSION_ATLEAST(2, 0, 8)
+    SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_BT709);
+#endif
 
     FrameStore store;
     memset(&store, 0, sizeof(store));
@@ -3729,22 +4024,23 @@ int main(int argc, char** argv) {
     audio.usb_mode = cfg.usb_mode;
     SDL_AtomicSet(&audio.muted, cfg.muted ? 1 : 0);
     SDL_AtomicSet(&audio.volume_pct, cfg.volume_pct);
+    SDL_AtomicSet(&audio.dev_open, 0);
 
-    /* Open audio device once at startup (512 samples ~10.67ms); jitter buffer adapts per mode */
-    SDL_AudioSpec want, have;
-    memset(&want, 0, sizeof(want));
-    want.freq     = 48000;
-    want.format   = AUDIO_S16LSB;
-    want.channels = 2;
-    want.samples  = 512;
-    want.callback = audio_sdl_callback;
-    want.userdata = &audio;
-    audio.dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    if (audio.dev != 0) {
-        audio.cb_bytes = (have.size > 0u) ? (uint32_t)have.size : 2048u;
-        audio.last_vol = cfg.muted ? 0 : cfg.volume_pct;
-        SDL_PauseAudioDevice(audio.dev, 0);
+    if (!store.mtx || !audio.mtx) {
+        show_fatal_error(win, "Failed to create SDL synchronization mutexes.");
+        if (audio.mtx) SDL_DestroyMutex(audio.mtx);
+        if (store.mtx) SDL_DestroyMutex(store.mtx);
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
     }
+
+    /* Open default playback device at startup (512 samples ~10.67ms); hot-swapped via SDL_AUDIODEVICE* events */
+    (void)audio_reopen_default(&audio, cfg.muted, cfg.volume_pct);
 
     StreamSession sess;
     memset(&sess, 0, sizeof(sess));
@@ -3781,7 +4077,12 @@ int main(int argc, char** argv) {
 
     SDL_Texture* tex = NULL;
     int tex_w = 0, tex_h = 0;
+    FramePixFmt tex_fmt = FRAME_FMT_NONE;
     uint8_t* stage_bgra = NULL;
+    int stage_bgra_w = 0, stage_bgra_h = 0;
+    uint8_t* stage_yuv = NULL;
+    size_t stage_yuv_cap = 0u;
+    FramePixFmt stage_fmt = FRAME_FMT_NONE;
     int stage_w = 0, stage_h = 0;
     uint64_t shown_seq = 0;
     char shown_title[256] = "";
@@ -3847,14 +4148,35 @@ int main(int argc, char** argv) {
                 SDL_AtomicSet(&app_running, 0);
             } else if (ev.type == SDL_RENDER_DEVICE_RESET || ev.type == SDL_RENDER_TARGETS_RESET) {
                 /* Windows D3D / GPU device loss: destroy and recreate video + GUI atlas textures */
-                if (tex) { SDL_DestroyTexture(tex); tex = NULL; tex_w = 0; tex_h = 0; }
+                if (tex) { SDL_DestroyTexture(tex); tex = NULL; tex_w = 0; tex_h = 0; tex_fmt = FRAME_FMT_NONE; }
                 gui_destroy_textures(&gui);
                 gui_ensure_textures(&gui, ren);
                 need_redraw = true;
+            } else if (ev.type == SDL_AUDIODEVICEREMOVED) {
+                if (!ev.adevice.iscapture && audio.dev != 0 && ev.adevice.which == audio.dev) {
+                    fprintf(stderr, "[AUD] Output device %u removed; reopening default device...\n",
+                            (unsigned)audio.dev);
+                    (void)audio_reopen_default(&audio, cfg.muted, cfg.volume_pct);
+                }
+            } else if (ev.type == SDL_AUDIODEVICEADDED) {
+                if (!ev.adevice.iscapture && audio.dev == 0) {
+                    if (audio_reopen_default(&audio, cfg.muted, cfg.volume_pct)) {
+                        fprintf(stderr, "[AUD] Playback device %u opened.\n", (unsigned)audio.dev);
+                        if (sess.active && !sess.usb_mode && !sess.athr) {
+                            sess.athr = SDL_CreateThread(audio_thread_fn, "s2_audio", &sess.aargs);
+                        }
+                    }
+                }
             } else if (ev.type == SDL_WINDOWEVENT) {
                 if (ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
                     ev.window.event == SDL_WINDOWEVENT_RESIZED ||
-                    ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                    ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                    ev.window.event == SDL_WINDOWEVENT_RESTORED ||
+                    ev.window.event == SDL_WINDOWEVENT_SHOWN
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+                    || ev.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED
+#endif
+                    ) {
                     if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                         bool win_fs = (SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0u;
                         cfg.fullscreen = win_fs;
@@ -4002,12 +4324,15 @@ int main(int argc, char** argv) {
 
         /* macOS / Cross-Platform: avoid Metal/VSync stall and 60 Hz spin when minimized OR hidden */
         if (SDL_GetWindowFlags(win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) {
+            if (act.save_volume) {
+                config_save(&cfg);
+            }
             need_redraw = false;
             SDL_Delay(50);
             continue;
         }
 
-        /* Snapshot FrameStore telemetry + swap new BGRA frame zero-copy */
+        /* Snapshot FrameStore telemetry + swap new IYUV/BGRA frame zero-copy */
         TelemetrySnap tel;
         memset(&tel, 0, sizeof(tel));
         bool has_new_frame = false;
@@ -4027,18 +4352,36 @@ int main(int argc, char** argv) {
         snprintf(tel.title, sizeof(tel.title), "%.159s", store.title);
 
         if (gui.mode == UI_MODE_STREAMING && store.seq != shown_seq &&
-            store.bgra && store.width > 0 && store.height > 0) {
-            uint8_t* old_stage = stage_bgra;
-            int      old_w     = stage_w;
-            int      old_h     = stage_h;
-            stage_bgra         = store.bgra;
-            stage_w            = store.width;
-            stage_h            = store.height;
-            store.bgra         = old_stage;
-            store.width        = old_w;
-            store.height       = old_h;
-            shown_seq          = store.seq;
-            has_new_frame      = true;
+            store.width > 0 && store.height > 0) {
+            if (store.fmt == FRAME_FMT_IYUV && store.yuv) {
+                uint8_t* old_yuv = stage_yuv;
+                size_t   old_cap = stage_yuv_cap;
+                stage_yuv        = store.yuv;
+                stage_yuv_cap    = store.yuv_cap;
+                store.yuv        = old_yuv;
+                store.yuv_cap    = old_cap;
+                stage_fmt        = FRAME_FMT_IYUV;
+                stage_w          = store.width;
+                stage_h          = store.height;
+                shown_seq        = store.seq;
+                has_new_frame    = true;
+            } else if (store.fmt == FRAME_FMT_BGRA && store.bgra &&
+                       store.bgra_w == store.width && store.bgra_h == store.height) {
+                uint8_t* old_stage = stage_bgra;
+                int      old_w     = stage_bgra_w;
+                int      old_h     = stage_bgra_h;
+                stage_bgra         = store.bgra;
+                stage_bgra_w       = store.bgra_w;
+                stage_bgra_h       = store.bgra_h;
+                store.bgra         = old_stage;
+                store.bgra_w       = old_w;
+                store.bgra_h       = old_h;
+                stage_fmt          = FRAME_FMT_BGRA;
+                stage_w            = store.width;
+                stage_h            = store.height;
+                shown_seq          = store.seq;
+                has_new_frame      = true;
+            }
         }
         SDL_UnlockMutex(store.mtx);
 
@@ -4154,16 +4497,28 @@ int main(int argc, char** argv) {
         }
 
         /* Upload decoded video frame (or re-upload after D3D device reset) */
-        if (gui.mode == UI_MODE_STREAMING && (has_new_frame || (!tex && stage_bgra && stage_w > 0 && stage_h > 0))) {
-            if (!tex || tex_w != stage_w || tex_h != stage_h) {
+        if (gui.mode == UI_MODE_STREAMING &&
+            (has_new_frame || (!tex && stage_fmt != FRAME_FMT_NONE && stage_w > 0 && stage_h > 0))) {
+            Uint32 want_sdl_fmt = (stage_fmt == FRAME_FMT_IYUV) ? SDL_PIXELFORMAT_IYUV : SDL_PIXELFORMAT_BGRA32;
+            if (!tex || tex_w != stage_w || tex_h != stage_h || tex_fmt != stage_fmt) {
                 if (tex) SDL_DestroyTexture(tex);
-                tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_BGRA32,
+                tex = SDL_CreateTexture(ren, want_sdl_fmt,
                                         SDL_TEXTUREACCESS_STREAMING, stage_w, stage_h);
-                tex_w = stage_w;
-                tex_h = stage_h;
+                tex_w   = stage_w;
+                tex_h   = stage_h;
+                tex_fmt = stage_fmt;
             }
-            if (tex && stage_bgra) {
-                SDL_UpdateTexture(tex, NULL, stage_bgra, stage_w * 4);
+            if (tex) {
+                if (stage_fmt == FRAME_FMT_IYUV && stage_yuv) {
+                    int uv_w = stage_w / 2;
+                    int uv_h = stage_h / 2;
+                    const Uint8* yp = stage_yuv;
+                    const Uint8* up = yp + (size_t)stage_w * (size_t)stage_h;
+                    const Uint8* vp = up + (size_t)uv_w * (size_t)uv_h;
+                    SDL_UpdateYUVTexture(tex, NULL, yp, stage_w, up, uv_w, vp, uv_w);
+                } else if (stage_fmt == FRAME_FMT_BGRA && stage_bgra) {
+                    SDL_UpdateTexture(tex, NULL, stage_bgra, stage_w * 4);
+                }
             }
             need_redraw = true;
         }
@@ -4336,8 +4691,12 @@ int main(int argc, char** argv) {
                 }
             }
             session_stop(&sess, &audio, &store);
-            if (tex) { SDL_DestroyTexture(tex); tex = NULL; tex_w = 0; tex_h = 0; }
+            if (tex) { SDL_DestroyTexture(tex); tex = NULL; tex_w = 0; tex_h = 0; tex_fmt = FRAME_FMT_NONE; }
             free(stage_bgra); stage_bgra = NULL;
+            stage_bgra_w = 0; stage_bgra_h = 0;
+            free(stage_yuv);  stage_yuv  = NULL;
+            stage_yuv_cap = 0u;
+            stage_fmt = FRAME_FMT_NONE;
             stage_w = 0; stage_h = 0;
             gui.drawer_open         = false;
             gui.drawer_scroll       = 0;
@@ -4383,8 +4742,12 @@ int main(int argc, char** argv) {
                 launcher_edited_br  = false;
                 launcher_edited_res = false;
 
-                if (tex) { SDL_DestroyTexture(tex); tex = NULL; tex_w = 0; tex_h = 0; }
+                if (tex) { SDL_DestroyTexture(tex); tex = NULL; tex_w = 0; tex_h = 0; tex_fmt = FRAME_FMT_NONE; }
                 free(stage_bgra); stage_bgra = NULL;
+                stage_bgra_w = 0; stage_bgra_h = 0;
+                free(stage_yuv);  stage_yuv  = NULL;
+                stage_yuv_cap = 0u;
+                stage_fmt = FRAME_FMT_NONE;
                 stage_w = 0; stage_h = 0;
                 gui.launcher_err[0]     = '\0';
                 gui.mode                = UI_MODE_STREAMING;
@@ -4421,14 +4784,18 @@ int main(int argc, char** argv) {
     SDL_DestroyMutex(audio.mtx);
     SDL_DestroyMutex(store.mtx);
     free(stage_bgra);
+    free(stage_yuv);
     free(store.bgra);
+    free(store.yuv);
     if (tex) SDL_DestroyTexture(tex);
     gui_destroy_textures(&gui);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
 #ifdef _WIN32
-    WSACleanup();
+    if (SDL_AtomicGet(&g_dns_inflight) == 0) {
+        WSACleanup();
+    }
 #endif
     return 0;
 }

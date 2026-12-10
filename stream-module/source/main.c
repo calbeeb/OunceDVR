@@ -20,11 +20,15 @@
 
 #include "poc_tipc.h"
 #include "nv12_jpeg.h"
+#include "s2_fast_copy.h"
 #include "s2_audio.h"
 #include "s2_usb.h"
 
 u32 __nx_applet_type = AppletType_None;
-size_t __nx_heap_size = 0x4400000; // 68 MiB heap (15.5 MiB base + 32 MiB work + 10 MiB pool + ~10.5 MiB headroom)
+// Peak 003a heap budget: 42 MiB relay TMEM (32M work + 10M pool, 2M aligned -> ~44 MiB w/ align slack)
+// + ~13.3 MiB 0083/vi2/tiles + 3 MiB AsyncSender + ~1.8 MiB audio/USB/stacks/BSD = ~62.1 MiB peak.
+// Keep 68 MiB (0x4400000) to preserve >= 4 MiB OOM safety margin.
+size_t __nx_heap_size = 0x4400000;
 
 void __appInit(void) {}
 void __appExit(void) {}
@@ -351,6 +355,8 @@ static u16         g_nv12_height = 0;
 static u32         g_nv12_stride = 0;
 static atomic_uint g_nv12_seq = 0;
 static atomic_bool g_nv12_ready = false;
+static atomic_uint g_nv12_cap_w = S2_CAP_W;
+static atomic_uint g_nv12_cap_h = S2_CAP_H;
 
 static void s2_wake_nv12_waiters(void) {
     mutexLock(&g_nv12_mtx);
@@ -478,29 +484,54 @@ static bool s2_query_is_ethernet(void) {
 }
 
 /* Cached 4-second nifm IP poll shared across :9090/:9091/:9092 so idle accept()
- * loops auto-rebind cleanly after sleep/wake, offline->online, or Ethernet<->Wi-Fi. */
+ * loops auto-rebind cleanly after sleep/wake, offline->online, or Ethernet<->Wi-Fi.
+ * Preserves s_last_ip on transient nifmInitialize() failure and requires >=2 consecutive
+ * 0u refreshes before dropping a previously known nonzero IP. */
 static u32 s2_query_current_ip_cached(void) {
     static u64 s_last_ns = 0ULL;
+    static u64 s_init_fail_ns = 0ULL;
     static u32 s_last_ip = 0u;
+    static u32 s_zero_streak = 0u;
     u64 now_ns = armTicksToNs(armGetSystemTick());
 
     mutexLock(&g_nifm_mtx);
-    if (s_last_ns != 0ULL && now_ns >= s_last_ns && (now_ns - s_last_ns) < 4000000000ULL) {
+    const u64 ttl_ns = (s_zero_streak == 1u) ? 1500000000ULL : 4000000000ULL;
+    if (s_last_ns != 0ULL && now_ns >= s_last_ns && (now_ns - s_last_ns) < ttl_ns) {
         u32 cached = s_last_ip;
         mutexUnlock(&g_nifm_mtx);
         return cached;
     }
-    u32 ip = 0u;
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-        if (R_FAILED(nifmGetCurrentIpAddress(&ip))) {
-            ip = 0u;
-        }
-        nifmExit();
+    if (s_init_fail_ns != 0ULL && now_ns >= s_init_fail_ns && (now_ns - s_init_fail_ns) < 500000000ULL) {
+        u32 cached = s_last_ip;
+        mutexUnlock(&g_nifm_mtx);
+        return cached;
     }
-    s_last_ip = ip;
+    if (R_FAILED(nifmInitialize(NifmServiceType_User))) {
+        s_init_fail_ns = now_ns;
+        u32 cached = s_last_ip;
+        mutexUnlock(&g_nifm_mtx);
+        return cached;
+    }
+    s_init_fail_ns = 0ULL;
+    u32 ip = 0u;
+    if (R_FAILED(nifmGetCurrentIpAddress(&ip))) {
+        ip = 0u;
+    }
+    nifmExit();
+
     s_last_ns = now_ns;
+    if (ip != 0u) {
+        s_zero_streak = 0u;
+        s_last_ip = ip;
+    } else if (s_last_ip != 0u) {
+        s_zero_streak++;
+        if (s_zero_streak >= 2u) {
+            s_last_ip = 0u;
+        }
+    }
+    u32 res = s_last_ip;
     mutexUnlock(&g_nifm_mtx);
-    return ip;
+    return res;
 }
 
 static int s2_accept_with_ip_watch(int srv, u32 bound_ip, bool* out_rebind, u32* out_new_ip) {
@@ -553,6 +584,16 @@ static bool tcp_peer_closed(int fd, int* out_errno) {
     return false;
 }
 
+static bool s2_tcp_session_lost(int fd, u32 bound_ip, int* out_errno, bool* out_ip_changed) {
+    if (out_ip_changed) *out_ip_changed = false;
+    if (tcp_peer_closed(fd, out_errno)) return true;
+    if (bound_ip != 0u && s2_query_current_ip_cached() != bound_ip) {
+        if (out_ip_changed) *out_ip_changed = true;
+        return true;
+    }
+    return false;
+}
+
 static bool tcp_send_all(int fd, const void* buf, size_t len) {
     const u8* p = (const u8*)buf;
     while (len > 0) {
@@ -565,14 +606,17 @@ static bool tcp_send_all(int fd, const void* buf, size_t len) {
     return true;
 }
 
-static bool tcp_recv_file_atomic(int fd, const char* dst_path, size_t expected_size) {
-    if (expected_size == 0 || expected_size > (8u * 1024u * 1024u)) {
+static bool tcp_recv_file_atomic(int fd, const char* dst_path, size_t expected_size, bool require_nso0) {
+    if (expected_size == 0 || expected_size > (8u * 1024u * 1024u) ||
+        (require_nso0 && expected_size < 4u)) {
         const char* err = "ERR BAD_SIZE\n";
         tcp_send_all(fd, err, strlen(err));
         return false;
     }
     char tmp_path[256];
+    char bak_path[256];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", dst_path);
     FILE* f = fopen(tmp_path, "wb");
     if (!f) {
         const char* err = "ERR OPEN_TMP\n";
@@ -580,6 +624,7 @@ static bool tcp_recv_file_atomic(int fd, const char* dst_path, size_t expected_s
         return false;
     }
     u8 chunk[4096];
+    u8 head4[4] = {0};
     size_t got = 0;
     while (got < expected_size && atomic_load(&g_running)) {
         size_t want = expected_size - got;
@@ -593,6 +638,11 @@ static bool tcp_recv_file_atomic(int fd, const char* dst_path, size_t expected_s
                 tcp_send_all(fd, err, strlen(err));
             }
             return false;
+        }
+        if (got < 4u) {
+            size_t take = 4u - got;
+            if ((size_t)n < take) take = (size_t)n;
+            memcpy(head4 + got, chunk, take);
         }
         if (fwrite(chunk, 1, (size_t)n, f) != (size_t)n) {
             fclose(f);
@@ -610,12 +660,34 @@ static bool tcp_recv_file_atomic(int fd, const char* dst_path, size_t expected_s
     }
     fflush(f);
     fclose(f);
-    remove(dst_path);
+    if (require_nso0 && memcmp(head4, "NSO0", 4) != 0) {
+        remove(tmp_path);
+        const char* err = "ERR BAD_MAGIC\n";
+        tcp_send_all(fd, err, strlen(err));
+        return false;
+    }
+    struct stat st;
+    bool had_dst = (stat(dst_path, &st) == 0);
+    if (had_dst) {
+        remove(bak_path);
+        if (rename(dst_path, bak_path) != 0) {
+            remove(tmp_path);
+            const char* err = "ERR BACKUP\n";
+            tcp_send_all(fd, err, strlen(err));
+            return false;
+        }
+    }
     if (rename(tmp_path, dst_path) != 0) {
+        if (had_dst) {
+            rename(bak_path, dst_path);
+        }
         remove(tmp_path);
         const char* err = "ERR RENAME\n";
         tcp_send_all(fd, err, strlen(err));
         return false;
+    }
+    if (had_dst) {
+        remove(bak_path);
     }
     char ok[64];
     snprintf(ok, sizeof(ok), "OK %zu\n", got);
@@ -655,74 +727,6 @@ static int open_listen_socket(u16 port, int backlog) {
 }
 
 // Control & Hot-Update server on TCP :9090 (auto-rebinds after Switch 2 sleep/wake)
-/* 1-shot, <50ms diagnostic probe of 0081 (pool=1, param5=2): tests gsv:t(1) + 0x14 + 0x1b + 0x3fa + 0x332(ind0)
- * and immediately tears down every handle cleanly. Refuses if a :9091 viewer is active. */
-static void probe_0081_once(char* out, size_t out_cap) {
-    if (atomic_load(&g_viewer_active) != 0u) {
-        snprintf(out, out_cap, "ERR VIEWER_ACTIVE (disconnect s2_viewer first)\n");
-        return;
-    }
-    void* tls = armGetTls();
-    Handle gsv_root = INVALID_HANDLE, gsv_user = INVALID_HANDLE;
-    Handle enc_creator = INVALID_HANDLE, vi2_s = INVALID_HANDLE;
-    u32 r_sm = 0xFFFFFFFFu, r_11 = 0xFFFFFFFFu, r_14 = 0xFFFFFFFFu;
-    u32 r_1b = 0xFFFFFFFFu, r_3fa = 0xFFFFFFFFu, r_332 = 0xFFFFFFFFu;
-    u64 cookie = 0;
-    u64 info1f = 0, info20 = 0;
-    svcGetInfo(&info1f, 0x1f, CUR_PROCESS_HANDLE, 0);
-    svcGetInfo(&info20, 0x20, CUR_PROCESS_HANDLE, 0);
-    u64 res_sz = (info1f != 0) ? info1f : 0x1200000ULL;
-
-    Result rc = open_tipc_service(POC_GSV_T_SERVICE, &gsv_root);
-    r_sm = (u32)rc;
-    if (R_FAILED(rc)) goto done;
-
-    poc_pack_gsv_t_open(tls, 1u /* pool=1 -> 0081 */, POC_GSV_T_PARAM5_FULL);
-    rc = svcSendSyncRequest(gsv_root);
-    r_11 = R_SUCCEEDED(rc) ? poc_parse_gsv_t_open(tls, &gsv_user, &cookie) : (u32)rc;
-    if (R_FAILED(rc) || r_11 != 0 || gsv_user == INVALID_HANDLE) goto done;
-
-    poc_pack_0081_user_init(tls, POC_CUR_PROCESS_HANDLE, cookie, res_sz);
-    rc = svcSendSyncRequest(gsv_user);
-    r_14 = R_SUCCEEDED(rc) ? poc_parse_result(tls) : (u32)rc;
-    if (R_FAILED(rc) || r_14 != 0) goto done;
-
-    poc_pack_user_bind_proc(tls, POC_CUR_PROCESS_HANDLE);
-    rc = svcSendSyncRequest(gsv_user);
-    r_1b = R_SUCCEEDED(rc) ? poc_parse_result(tls) : (u32)rc;
-    if (R_FAILED(rc) || r_1b != 0) goto done;
-
-    poc_pack_cmd0(tls, 0x3fa);
-    rc = svcSendSyncRequest(gsv_user);
-    r_3fa = R_SUCCEEDED(rc) ? poc_parse_handle_reply(tls, &enc_creator) : (u32)rc;
-
-    poc_pack_cmd_u32(tls, 0x332, 0x20u /* ind0 */);
-    rc = svcSendSyncRequest(gsv_user);
-    r_332 = R_SUCCEEDED(rc) ? poc_parse_handle_reply(tls, &vi2_s) : (u32)rc;
-
-done:
-    if (vi2_s != INVALID_HANDLE) {
-        close_tipc_handle(&vi2_s, "probe_vi2");
-        if (gsv_user != INVALID_HANDLE) {
-            poc_pack_cmd0(tls, 0x333);
-            svcSendSyncRequest(gsv_user);
-        }
-    }
-    close_tipc_handle(&enc_creator, "probe_enc_creator");
-    if (gsv_user != INVALID_HANDLE && r_3fa == 0) {
-        poc_pack_cmd0(tls, 0x3fb);
-        svcSendSyncRequest(gsv_user);
-    }
-    close_tipc_handle(&gsv_user,    "probe_0081_user");
-    close_tipc_handle(&gsv_root,    "probe_gsv_t_root");
-
-    snprintf(out, out_cap,
-        "PROBE0081 sm=0x%x gsvt11=0x%x init14=0x%x bind1b=0x%x enc3fa=0x%x vi2_332=0x%x info1f=0x%llx info20=0x%llx\n",
-        r_sm, r_11, r_14, r_1b, r_3fa, r_332,
-        (unsigned long long)info1f, (unsigned long long)info20);
-    poc_log("[CTRL] %s", out);
-}
-
 static void ctrl_thread_main(void* arg) {
     (void)arg;
     while (atomic_load(&g_running)) {
@@ -773,19 +777,48 @@ static void ctrl_thread_main(void* arg) {
             setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &cto, sizeof(cto));
             setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &cto, sizeof(cto));
 
+            /* Enforce a single 5-second total deadline for reading the command line and
+             * reject >= 159 B lines without executing a truncated prefix. */
             char line[160];
             size_t pos = 0;
-            while (pos + 1 < sizeof(line) && atomic_load(&g_running)) {
+            bool line_too_long = false;
+            bool line_timed_out = false;
+            const u64 line_start_ns = armTicksToNs(armGetSystemTick());
+            const u64 line_deadline_ns = 5000000000ULL;
+            while (atomic_load(&g_running)) {
+                u64 now_ns = armTicksToNs(armGetSystemTick());
+                u64 elapsed_ns = (now_ns >= line_start_ns) ? (now_ns - line_start_ns) : line_deadline_ns;
+                if (elapsed_ns >= line_deadline_ns) {
+                    line_timed_out = true;
+                    break;
+                }
+                int rem_ms = (int)((line_deadline_ns - elapsed_ns + 999999ULL) / 1000000ULL);
+                if (rem_ms > 500) rem_ms = 500;
+                struct pollfd pfd = { .fd = cli, .events = POLLIN, .revents = 0 };
+                int pr = poll(&pfd, 1, rem_ms);
+                if (pr == 0) continue;
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
                 char ch = 0;
                 ssize_t r = recv(cli, &ch, 1, 0);
                 if (r <= 0) break;
                 if (ch == '\r') continue;
                 if (ch == '\n') break;
+                if (pos + 1 >= sizeof(line)) {
+                    line_too_long = true;
+                    break;
+                }
                 line[pos++] = ch;
             }
             line[pos] = '\0';
 
-            if (strcmp(line, "PING") == 0) {
+            if (line_too_long) {
+                tcp_send_all(cli, "ERR LINE_TOO_LONG\n", 18);
+            } else if (line_timed_out) {
+                if (pos > 0) tcp_send_all(cli, "ERR TIMEOUT\n", 12);
+            } else if (strcmp(line, "PING") == 0) {
                 tcp_send_all(cli, "PONG\n", 5);
             } else if (strcmp(line, "GETLOG") == 0) {
                 char* log_copy = NULL;
@@ -858,20 +891,9 @@ static void ctrl_thread_main(void* arg) {
                 unsigned long sz = strtoul(line + 10, NULL, 10);
                 mkdir("sdmc:/kaihen/bin", 0777);
                 mkdir("sdmc:/kaihen/bin/attach", 0777);
-                tcp_recv_file_atomic(cli, S2_ATTACH_PATH, (size_t)sz);
+                tcp_recv_file_atomic(cli, S2_ATTACH_PATH, (size_t)sz, true);
             } else if (strcmp(line, "ENABLEATTACH") == 0) {
-                mkdir("sdmc:/kaihen/config", 0777);
-                FILE* inf = fopen(S2_INI_PATH, "wb");
-                if (inf) {
-                    const char* cfg = "[modules]\nattach = true\n";
-                    fwrite(cfg, 1, strlen(cfg), inf);
-                    fflush(inf);
-                    fclose(inf);
-                    tcp_send_all(cli, "OK ATTACH=1\n", 12);
-                    poc_log("[CTRL] wrote %s (attach=true)", S2_INI_PATH);
-                } else {
-                    tcp_send_all(cli, "ERR OPEN_INI\n", 13);
-                }
+                tcp_send_all(cli, "ERR DISABLED\n", 13);
             } else if (strncmp(line, "QUALITY ", 8) == 0) {
                 int q = atoi(line + 8);
                 if (q == 0) {
@@ -891,12 +913,12 @@ static void ctrl_thread_main(void* arg) {
             } else if (strncmp(line, "PUTNSO ", 7) == 0) {
                 unsigned long sz = strtoul(line + 7, NULL, 10);
                 mkdir("sdmc:/kaihen/plugins", 0777);
-                tcp_recv_file_atomic(cli, S2_NSO_PATH, (size_t)sz);
+                tcp_recv_file_atomic(cli, S2_NSO_PATH, (size_t)sz, true);
             } else if (strncmp(line, "PUTHBL ", 7) == 0) {
                 unsigned long sz = strtoul(line + 7, NULL, 10);
                 mkdir("sdmc:/kaihen/bin", 0777);
                 mkdir("sdmc:/kaihen/bin/game", 0777);
-                tcp_recv_file_atomic(cli, S2_HBL_PATH, (size_t)sz);
+                tcp_recv_file_atomic(cli, S2_HBL_PATH, (size_t)sz, true);
             } else if (strncmp(line, "PUTSUBSDK ", 10) == 0) {
                 char tid[32] = {0};
                 unsigned long sz = 0;
@@ -908,14 +930,12 @@ static void ctrl_thread_main(void* arg) {
                     snprintf(dir2, sizeof(dir2), "sdmc:/kaihen/contents/%s/exefs", tid);
                     mkdir(dir2, 0777);
                     snprintf(dst, sizeof(dst), "sdmc:/kaihen/contents/%s/exefs/subsdk9", tid);
-                    tcp_recv_file_atomic(cli, dst, (size_t)sz);
+                    tcp_recv_file_atomic(cli, dst, (size_t)sz, true);
                 } else {
                     tcp_send_all(cli, "ERR BAD_ARGS\n", 13);
                 }
             } else if (strcmp(line, "PROBE0081") == 0) {
-                char presp[256];
-                probe_0081_once(presp, sizeof(presp));
-                tcp_send_all(cli, presp, strlen(presp));
+                tcp_send_all(cli, "ERR DISABLED\n", 13);
             } else if (strcmp(line, "QUIT") == 0) {
                 tcp_send_all(cli, "BYE\n", 4);
                 s2_request_graceful_shutdown();
@@ -967,59 +987,6 @@ typedef struct {
 static u8 g_ds_y[160u * 128u] __attribute__((aligned(64)));
 static u8 g_ds_uv[160u * 64u] __attribute__((aligned(64)));
 
-/* Exact 3:2 integer area downsample for NV12 tile: 240 x src_h -> 160 x dst_h (dst_h = src_h * 2 / 3) */
-static void downsample_nv12_tile_3to2(const u8* y_src, const u8* uv_src, u32 stride,
-                                      u32 src_h, u8* y_dst, u8* uv_dst) {
-    /* Luma Y: 3x3 -> 2x2 using shift-only 3:1 bilinear weights (zero division) */
-    u32 y_groups = src_h / 3u;
-    for (u32 gy = 0; gy < y_groups; gy++) {
-        const u8* s0 = y_src + (size_t)(gy * 3u + 0u) * stride;
-        const u8* s1 = y_src + (size_t)(gy * 3u + 1u) * stride;
-        const u8* s2 = y_src + (size_t)(gy * 3u + 2u) * stride;
-        u8* d0 = y_dst + (size_t)(gy * 2u + 0u) * 160u;
-        u8* d1 = y_dst + (size_t)(gy * 2u + 1u) * 160u;
-        for (u32 gx = 0; gx < 80u; gx++) {
-            u32 sx = gx * 3u;
-            u32 dx = gx * 2u;
-            u32 r00 = (3u * s0[sx + 0u] + s0[sx + 1u] + 2u) >> 2;
-            u32 r01 = (s0[sx + 1u] + 3u * s0[sx + 2u] + 2u) >> 2;
-            u32 r10 = (3u * s1[sx + 0u] + s1[sx + 1u] + 2u) >> 2;
-            u32 r11 = (s1[sx + 1u] + 3u * s1[sx + 2u] + 2u) >> 2;
-            u32 r20 = (3u * s2[sx + 0u] + s2[sx + 1u] + 2u) >> 2;
-            u32 r21 = (s2[sx + 1u] + 3u * s2[sx + 2u] + 2u) >> 2;
-            d0[dx + 0u] = (u8)((3u * r00 + r10 + 2u) >> 2);
-            d0[dx + 1u] = (u8)((3u * r01 + r11 + 2u) >> 2);
-            d1[dx + 0u] = (u8)((r10 + 3u * r20 + 2u) >> 2);
-            d1[dx + 1u] = (u8)((r11 + 3u * r21 + 2u) >> 2);
-        }
-    }
-    /* Chroma UV: 120 UV pairs x (src_h/2) -> 80 UV pairs x (dst_h/2) */
-    u32 uv_groups = (src_h >> 1) / 3u;
-    for (u32 gy = 0; gy < uv_groups; gy++) {
-        const u8* s0 = uv_src + (size_t)(gy * 3u + 0u) * stride;
-        const u8* s1 = uv_src + (size_t)(gy * 3u + 1u) * stride;
-        const u8* s2 = uv_src + (size_t)(gy * 3u + 2u) * stride;
-        u8* d0 = uv_dst + (size_t)(gy * 2u + 0u) * 160u;
-        u8* d1 = uv_dst + (size_t)(gy * 2u + 1u) * 160u;
-        for (u32 gx = 0; gx < 40u; gx++) {
-            u32 sx = gx * 6u; /* 3 interleaved (U,V) pairs = 6 bytes */
-            u32 dx = gx * 4u; /* 2 interleaved (U,V) pairs = 4 bytes */
-            for (u32 ch = 0; ch < 2u; ch++) {
-                u32 r00 = (3u * s0[sx + ch] + s0[sx + 2u + ch] + 2u) >> 2;
-                u32 r01 = (s0[sx + 2u + ch] + 3u * s0[sx + 4u + ch] + 2u) >> 2;
-                u32 r10 = (3u * s1[sx + ch] + s1[sx + 2u + ch] + 2u) >> 2;
-                u32 r11 = (s1[sx + 2u + ch] + 3u * s1[sx + 4u + ch] + 2u) >> 2;
-                u32 r20 = (3u * s2[sx + ch] + s2[sx + 2u + ch] + 2u) >> 2;
-                u32 r21 = (s2[sx + 2u + ch] + 3u * s2[sx + 4u + ch] + 2u) >> 2;
-                d0[dx + ch]      = (u8)((3u * r00 + r10 + 2u) >> 2);
-                d0[dx + 2u + ch] = (u8)((3u * r01 + r11 + 2u) >> 2);
-                d1[dx + ch]      = (u8)((r10 + 3u * r20 + 2u) >> 2);
-                d1[dx + 2u + ch] = (u8)((r11 + 3u * r21 + 2u) >> 2);
-            }
-        }
-    }
-}
-
 static void configure_tile_grid(BandPool* pool, u32 cap_w, u32 cap_h, bool want_720,
                                 u32* out_w, u32* out_h) {
     if (want_720 && cap_w == 1920u && cap_h == 1080u) {
@@ -1069,29 +1036,6 @@ static void configure_tile_grid(BandPool* pool, u32 cap_w, u32 cap_h, bool want_
     }
 }
 
-static u64 hash_nv12_tile(const u8* y_src, const u8* uv_src, u32 stride, u32 w_px, u32 h_px) {
-    /* Mask off bottom 2 bits (0xFC) per byte: ignores +/-1..3 vi2 dithering noise while catching dark-theme fades */
-    const u64 mask = 0xFCFCFCFCFCFCFCFCULL;
-    u64 h = 0xcbf29ce484222325ULL;
-    u32 words_per_row = w_px >> 3;
-    for (u32 r = 0; r < h_px; r++) {
-        const u64* row = (const u64*)(y_src + (size_t)r * stride);
-        for (u32 c = 0; c < words_per_row; c++) {
-            h ^= (row[c] & mask);
-            h *= 0x100000001b3ULL;
-        }
-    }
-    u32 uv_h = h_px >> 1;
-    for (u32 r = 0; r < uv_h; r++) {
-        const u64* row = (const u64*)(uv_src + (size_t)r * stride);
-        for (u32 c = 0; c < words_per_row; c++) {
-            h ^= (row[c] & mask);
-            h *= 0x100000001b3ULL;
-        }
-    }
-    return h;
-}
-
 static void flush_and_encode_tiles(BandPool* p) {
     /* Single-core 003a pass across all 6 tile rows (48 tiles) */
     u32 tw = p->tile_w;
@@ -1118,7 +1062,7 @@ static void flush_and_encode_tiles(BandPool* p) {
             u8* y_src  = y_row  + x0;
             u8* uv_src = uv_row + x0;
 
-            u64 h = hash_nv12_tile(y_src, uv_src, p->stride, tw, h_px);
+            u64 h = s2_tile_crc32_hash(p->y_plane, p->uv_plane, p->stride, x0, y0, tw, h_px);
             if (!p->force_full && h == p->prev_hash[t]) {
                 p->tile_len[t] = 0u;
                 continue;
@@ -1126,7 +1070,7 @@ static void flush_and_encode_tiles(BandPool* p) {
 
             /* Encode entropy-coded scan body + EOI only (shared JPEG header sent once per packet!) */
             if (p->downscale_720) {
-                downsample_nv12_tile_3to2(y_src, uv_src, p->stride, h_px, g_ds_y, g_ds_uv);
+                s2_downsample_nv12_tile_3to2_neon(y_src, uv_src, p->stride, h_px, g_ds_y, g_ds_uv);
                 p->tile_len[t] = nv12_jpeg_encode_band(
                     p->jctx,
                     g_ds_y, 160u,
@@ -1156,6 +1100,7 @@ typedef struct {
     CondVar cv;
     CondVar cv_space;
     int     fd;
+    u32     bound_ip;
     bool    is_usb;
     bool    is_ethernet;
     u32     usb_gen;
@@ -1593,7 +1538,9 @@ static void s2_relay_work_main(void* arg) {
         } else if (valid && hipc.meta.type == CmifCommandType_Request &&
                    inh->command_id == S2_RELAY_CMD_POLL_VIEWER) {
             s2_close_req_handles(&hipc);
-            u32 active = atomic_load(&g_viewer_active);
+            u32 active = (atomic_load(&g_viewer_active) != 0u &&
+                          atomic_load(&g_nv12_cap_w) == S2_CAP_W &&
+                          atomic_load(&g_nv12_cap_h) == S2_CAP_H) ? 1u : 0u;
             s2_cmif_write_reply(msg, 0, &active, sizeof(active), NULL, 0);
         } else if (valid && hipc.meta.type == CmifCommandType_Request &&
                    inh->command_id == S2_RELAY_CMD_SUBMIT_H264 &&
@@ -1680,8 +1627,8 @@ static void s2_relay_work_main(void* arg) {
                     }
                     mutexUnlock(&g_nv12_mtx);
                     if (src_ptr != NULL && copy_bytes > 0u) {
-                        armDCacheFlush(src_ptr, copy_bytes);
-                        memcpy(out_ptr, src_ptr, copy_bytes);
+                        s2_nv12_stream_copy_flush((u8*)out_ptr, src_ptr,
+                                                  out_hdr.width, out_hdr.height, out_hdr.stride);
                         mutexLock(&g_nv12_mtx);
                         g_nv12_reading_slot = -1;
                         condvarWakeAll(&g_nv12_read_done_cv);
@@ -1693,7 +1640,9 @@ static void s2_relay_work_main(void* arg) {
         } else if (valid && hipc.meta.type == CmifCommandType_Request &&
                    inh->command_id == S2_RELAY_CMD_ACQUIRE_TMEM) {
             s2_close_req_handles(&hipc);
-            if (atomic_load(&g_viewer_active) == 0u) {
+            if (atomic_load(&g_viewer_active) == 0u ||
+                atomic_load(&g_nv12_cap_w) != S2_CAP_W ||
+                atomic_load(&g_nv12_cap_h) != S2_CAP_H) {
                 s2_cmif_write_reply(msg, MAKERESULT(Module_Libnx, LibnxError_NotInitialized), NULL, 0, NULL, 0);
             } else if (g_tmem_owner_slot != -1) {
                 s2_cmif_write_reply(msg, MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized), NULL, 0, NULL, 0);
@@ -1794,6 +1743,7 @@ static void s2_relay_work_main(void* arg) {
                     };
                     u8* src_ptr = NULL;
                     u32 copy_bytes = 0u;
+                    u32 copy_stride = 0u;
                     u32 cur_seq = atomic_load(&g_nv12_seq);
                     if (atomic_load(&g_nv12_ready) && cur_seq != in_wait.last_seq &&
                         g_nv12_src_ptr != NULL && g_nv12_ready_slot >= 0 &&
@@ -1803,11 +1753,12 @@ static void s2_relay_work_main(void* arg) {
                         g_nv12_reading_slot = g_nv12_ready_slot;
                         src_ptr        = g_nv12_src_ptr;
                         copy_bytes     = g_nv12_bytes;
+                        copy_stride    = g_nv12_stride;
                         out_hdr.seq    = cur_seq;
                         out_hdr.bytes  = copy_bytes;
                         out_hdr.width  = g_nv12_width;
                         out_hdr.height = g_nv12_height;
-                        out_hdr.stride = g_nv12_stride;
+                        out_hdr.stride = copy_stride;
                     }
                     mutexUnlock(&g_nv12_mtx);
 
@@ -1817,10 +1768,8 @@ static void s2_relay_work_main(void* arg) {
 
                     if (src_ptr != NULL && copy_bytes > 0u) {
                         u8* dst = g_tmem_pool_buf + (size_t)target_slot * S2_TMEM_SLOT_STRIDE;
-                        /* Flush vi2 DMA surface on-demand only when pulled by encoder (avoids 3.3 MiB Core 3 flush on skipped frames) */
-                        armDCacheFlush(src_ptr, copy_bytes);
-                        memcpy(dst, src_ptr, copy_bytes);
-                        armDCacheFlush(dst, copy_bytes);
+                        /* Single-pass row-wise dc civac -> ldnp/stnp -> dc cvac (skips dead stride padding) */
+                        s2_nv12_stream_copy_flush(dst, src_ptr, out_hdr.width, out_hdr.height, copy_stride);
                         mutexLock(&g_nv12_mtx);
                         g_nv12_reading_slot = -1;
                         condvarWakeAll(&g_nv12_read_done_cv);
@@ -2146,6 +2095,8 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         ipc_res = R_SUCCEEDED(rc) ? poc_parse_query_surface_size(tls, &q_size, &q_align) : 0;
         if (R_FAILED(rc) || ipc_res != 0 || q_size == 0) goto cleanup;
     }
+    atomic_store(&g_nv12_cap_w, cap_w);
+    atomic_store(&g_nv12_cap_h, cap_h);
 
     size_t align = (q_align > 0x1000u) ? (size_t)q_align : 0x1000u;
     surf_size = (size_t)((q_size + align - 1u) & ~(u64)(align - 1u));
@@ -2254,8 +2205,9 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
 
     u64 frames_enc = 0;
     u64 frames_drop = 0;
-    u64 frames_drop_60 = 0;
+    u64 frames_drop_30 = 0;
     u64 bytes_enc  = 0;
+    u64 bytes_enc_30 = 0;
     u64 t_start    = armGetSystemTick();
     u64 tick_freq  = armGetSystemTickFreq();
     int vi2_err_streak = 0;
@@ -2308,8 +2260,22 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             rc = tipc_send(vi2_cap_sess);
             ipc_res = R_SUCCEEDED(rc) ? poc_parse_fence_reply(tls, &cur_fence) : 0;
             if (R_FAILED(rc) || ipc_res != 0) {
+                if (!sender_ptr->is_usb) {
+                    int peer_err = 0;
+                    bool ip_chg = false;
+                    if (s2_tcp_session_lost(sender_ptr->fd, sender_ptr->bound_ip, &peer_err, &ip_chg)) {
+                        poc_log("[STREAM] break: TCP session lost during vi2::0x84 (ip_chg=%d errno=%d)", ip_chg ? 1 : 0, peer_err);
+                        mutexLock(&sender_ptr->mtx);
+                        sender_ptr->error = true;
+                        sender_ptr->stop  = true;
+                        condvarWakeAll(&sender_ptr->cv);
+                        condvarWakeAll(&sender_ptr->cv_space);
+                        mutexUnlock(&sender_ptr->mtx);
+                        break;
+                    }
+                }
                 vi2_err_streak++;
-                if (vi2_err_streak >= 60) {
+                if (vi2_err_streak >= 20) {
                     poc_log("[STREAM] break: vi2::0x84 retry exhausted rc=0x%x ipc=0x%x", rc, ipc_res);
                     break;
                 }
@@ -2322,6 +2288,20 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         // 1. Wait for current slot's vi2 capture fence (race-free 0x77 + 0xd9)
         if (R_FAILED(wait_sync_fence(tls, quick_sess, capture_done_event, &cur_fence))) {
             slot_pending = false;
+            if (!sender_ptr->is_usb) {
+                int peer_err = 0;
+                bool ip_chg = false;
+                if (s2_tcp_session_lost(sender_ptr->fd, sender_ptr->bound_ip, &peer_err, &ip_chg)) {
+                    poc_log("[STREAM] break: TCP session lost on vi2 fence timeout (ip_chg=%d errno=%d)", ip_chg ? 1 : 0, peer_err);
+                    mutexLock(&sender_ptr->mtx);
+                    sender_ptr->error = true;
+                    sender_ptr->stop  = true;
+                    condvarWakeAll(&sender_ptr->cv);
+                    condvarWakeAll(&sender_ptr->cv_space);
+                    mutexUnlock(&sender_ptr->mtx);
+                    break;
+                }
+            }
             fence_timeout_streak++;
             if (fence_timeout_streak >= 2) {
                 poc_log("[STREAM] break: vi2 fence timeout streak=%d (~2s); reopening 0083+vi2", fence_timeout_streak);
@@ -2338,8 +2318,22 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         ipc_res = R_SUCCEEDED(rc) ? poc_parse_vi2_frame_info(tls, &info) : 0;
         if (R_FAILED(rc) || ipc_res != 0 || info.capture_result != 0) {
             slot_pending = false;
+            if (!sender_ptr->is_usb) {
+                int peer_err = 0;
+                bool ip_chg = false;
+                if (s2_tcp_session_lost(sender_ptr->fd, sender_ptr->bound_ip, &peer_err, &ip_chg)) {
+                    poc_log("[STREAM] break: TCP session lost during vi2::0x93 (ip_chg=%d errno=%d)", ip_chg ? 1 : 0, peer_err);
+                    mutexLock(&sender_ptr->mtx);
+                    sender_ptr->error = true;
+                    sender_ptr->stop  = true;
+                    condvarWakeAll(&sender_ptr->cv);
+                    condvarWakeAll(&sender_ptr->cv_space);
+                    mutexUnlock(&sender_ptr->mtx);
+                    break;
+                }
+            }
             vi2_err_streak++;
-            if (vi2_err_streak >= 60) {
+            if (vi2_err_streak >= 20) {
                 poc_log("[STREAM] break: vi2::0x93 rc=0x%x ipc=0x%x cap_res=0x%x", rc, ipc_res, info.capture_result);
                 break;
             }
@@ -2404,7 +2398,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             if (R_FAILED(rc) || ipc_res != 0) {
                 slot_pending = false;
                 vi2_err_streak++;
-                if (vi2_err_streak >= 60) {
+                if (vi2_err_streak >= 20) {
                     poc_log("[STREAM] break: vi2::0x84(slot=%u) rc=0x%x ipc=0x%x", next_slot, rc, ipc_res);
                     break;
                 }
@@ -2438,8 +2432,9 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             t_start        = armGetSystemTick();
             frames_enc     = 0;
             bytes_enc      = 0;
+            bytes_enc_30   = 0;
             frames_drop    = 0;
-            frames_drop_60 = 0;
+            frames_drop_30 = 0;
         }
 
         // Backpressure: if async TCP sender already has an unsent frame waiting, skip encoding this tick
@@ -2449,7 +2444,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         mutexUnlock(&sender_ptr->mtx);
         if (sender_full) {
             frames_drop++;
-            frames_drop_60++;
+            frames_drop_30++;
             cur_slot  = next_slot;
             cur_fence = next_fence;
             continue;
@@ -2504,11 +2499,12 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
         bool packet_is_full = do_full && all_tiles_ok;
         s2_flush_settings_if_due(false);
         if (num_dirty == 0u || tile_hdr_len == 0u) {
-            /* Screen unchanged: poll TCP peer for immediate EOF/reset and advance keepalive counter */
+            /* Screen unchanged: poll TCP peer & IP change for immediate teardown and advance keepalive counter */
             if (!sender_ptr->is_usb) {
                 int peer_err = 0;
-                if (tcp_peer_closed(sender_ptr->fd, &peer_err)) {
-                    poc_log("[STREAM] break: TCP peer closed while static (errno=%d)", peer_err);
+                bool ip_chg = false;
+                if (s2_tcp_session_lost(sender_ptr->fd, sender_ptr->bound_ip, &peer_err, &ip_chg)) {
+                    poc_log("[STREAM] break: TCP session lost while static (ip_chg=%d errno=%d)", ip_chg ? 1 : 0, peer_err);
                     mutexLock(&sender_ptr->mtx);
                     sender_ptr->error = true;
                     sender_ptr->stop  = true;
@@ -2541,7 +2537,7 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
             int free_slot = (sender_ptr->sending_slot == 0) ? 1 : 0;
             if (sender_ptr->ready_slot >= 0) {
                 frames_drop++;
-                frames_drop_60++;
+                frames_drop_30++;
                 overwrote_unsent = true;
             }
             u8* dst = sender_ptr->buf[free_slot];
@@ -2602,34 +2598,40 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
 
         frames_enc++;
         bytes_enc += payload_len;
-        if ((frames_enc % 60u) == 0) {
+        bytes_enc_30 += payload_len;
+        if ((frames_enc % 30u) == 0) {
             if (atomic_load(&g_auto_quality)) {
                 int aq = atomic_load(&g_jpeg_quality);
                 if (sender_ptr->is_usb || sender_ptr->is_ethernet) {
-                    if (frames_drop_60 >= 2u && aq > 50) {
+                    if (frames_drop_30 >= 2u && aq > 50) {
                         aq -= 5;
                         if (aq < 50) aq = 50;
                         atomic_store(&g_jpeg_quality, aq);
-                    } else if (frames_drop_60 == 0 && aq < 85) {
+                    } else if (frames_drop_30 == 0 && aq < 85) {
                         aq += 5;
                         if (aq > 85) aq = 85;
                         atomic_store(&g_jpeg_quality, aq);
                     }
                 } else {
-                    u64 avg60 = bytes_enc / ((frames_enc % 180u == 0) ? 180u : (frames_enc % 180u));
+                    u64 avg30 = bytes_enc_30 / 30u;
                     int wifi_floor = cur_720 ? 35 : 25;
-                    if ((frames_drop_60 >= 2u || avg60 > 75000u) && aq > wifi_floor) {
+                    if ((frames_drop_30 >= 5u || avg30 > 100000u) && aq > wifi_floor) {
+                        aq -= 10;
+                        if (aq < wifi_floor) aq = wifi_floor;
+                        atomic_store(&g_jpeg_quality, aq);
+                    } else if ((frames_drop_30 >= 2u || avg30 > 75000u) && aq > wifi_floor) {
                         aq -= 5;
                         if (aq < wifi_floor) aq = wifi_floor;
                         atomic_store(&g_jpeg_quality, aq);
-                    } else if (frames_drop_60 == 0 && avg60 < 52000u && aq < 75) {
+                    } else if (frames_drop_30 == 0 && avg30 < 52000u && aq < 75) {
                         aq += 5;
                         if (aq > 75) aq = 75;
                         atomic_store(&g_jpeg_quality, aq);
                     }
                 }
             }
-            frames_drop_60 = 0;
+            frames_drop_30 = 0;
+            bytes_enc_30   = 0;
         }
         if ((frames_enc % 180u) == 0) {
             u64 now = armGetSystemTick();
@@ -2648,6 +2650,8 @@ static void stream_vi2_mjpeg_pass(AsyncSender* sender_ptr) {
     poc_log("[STREAM] client disconnected after %lu frames; tearing down", (unsigned long)frames_enc);
 
 cleanup:
+    atomic_store(&g_nv12_cap_w, S2_CAP_W);
+    atomic_store(&g_nv12_cap_h, S2_CAP_H);
     mutexLock(&g_nv12_mtx);
     atomic_store(&g_nv12_ready, false);
     g_nv12_src_ptr    = NULL;
@@ -2714,7 +2718,7 @@ cleanup:
     free_tmem_buffer_safe(&user_tmem_buf,    "s_user_tmem_buf");
 }
 
-static void stream_home_mjpeg(int client_fd, bool is_usb) {
+static void stream_home_mjpeg(int client_fd, bool is_usb, u32 bound_ip) {
     /* Signal TCP precedence and stop any active USB session BEFORE waiting on g_stream_session_mtx,
      * preventing a USB-C -> Wi-Fi switch deadlock where USB holds the session lock forever. */
     if (!is_usb) {
@@ -2735,6 +2739,7 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
     condvarInit(&sender.cv);
     condvarInit(&sender.cv_space);
     sender.fd           = client_fd;
+    sender.bound_ip     = bound_ip;
     sender.is_usb       = is_usb;
     sender.is_ethernet  = is_usb ? false : s2_query_is_ethernet();
     sender.usb_gen      = usb_gen;
@@ -2778,6 +2783,14 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
         bool send_err = sender.error;
         mutexUnlock(&sender.mtx);
         if (send_err) break;
+        if (!is_usb) {
+            int peer_err = 0;
+            bool ip_chg = false;
+            if (s2_tcp_session_lost(client_fd, bound_ip, &peer_err, &ip_chg)) {
+                poc_log("[STREAM] TCP session lost before vi2 pass (ip_chg=%d errno=%d)", ip_chg ? 1 : 0, peer_err);
+                break;
+            }
+        }
 
         stream_vi2_mjpeg_pass(&sender);
 
@@ -2785,6 +2798,14 @@ static void stream_home_mjpeg(int client_fd, bool is_usb) {
         send_err = sender.error;
         mutexUnlock(&sender.mtx);
         if (send_err || !atomic_load(&g_running) || (is_usb && !s2_usb_is_streaming_gen(sender.usb_gen))) break;
+        if (!is_usb) {
+            int peer_err = 0;
+            bool ip_chg = false;
+            if (s2_tcp_session_lost(client_fd, bound_ip, &peer_err, &ip_chg)) {
+                poc_log("[STREAM] TCP session lost after vi2 pass (ip_chg=%d errno=%d)", ip_chg ? 1 : 0, peer_err);
+                break;
+            }
+        }
         s2_sleep_ms(200u);
     }
 
@@ -2828,6 +2849,10 @@ static void usb_audio_thread_main(void* arg) {
             continue;
         }
         u32 my_gen = s2_usb_get_gen();
+        bool sess_open = true;
+        u64 idle_stall_start_ns = 0ULL;
+        u64 last_reopen_ns = 0ULL;
+        bool reopened_for_stall = false;
         poc_log("[USB-AUDIO] ScoopVideo opened; streaming 48kHz stereo PCM over EP1_IN (gen=%u)", my_gen);
         while (atomic_load(&g_running) && s2_usb_is_streaming_gen(my_gen) &&
                atomic_load(&g_usb_want_audio)) {
@@ -2836,9 +2861,36 @@ static void usb_audio_thread_main(void* arg) {
             if (!atomic_load(&g_running) || !s2_usb_is_streaming_gen(my_gen)) break;
 
             bool ring_err = false;
-            size_t got = s2_audio_read_pcm(&sess, pcm_buf + sizeof(S2AudioPacketHeader), 1920u, &ring_err);
+            bool is_idle = false;
+            size_t got = s2_audio_read_pcm(&sess, pcm_buf + sizeof(S2AudioPacketHeader), 1920u, &ring_err, &is_idle);
             if (ring_err) break;
-            if (got == 0u) continue;
+            if (got == 0u) {
+                if (is_idle) {
+                    u64 now_ns = armTicksToNs(armGetSystemTick());
+                    if (idle_stall_start_ns == 0ULL) {
+                        idle_stall_start_ns = now_ns;
+                    } else if (!reopened_for_stall &&
+                               now_ns >= idle_stall_start_ns &&
+                               (now_ns - idle_stall_start_ns) >= 3000000000ULL &&
+                               (last_reopen_ns == 0ULL || (now_ns >= last_reopen_ns && (now_ns - last_reopen_ns) >= 5000000000ULL))) {
+                        poc_log("[USB-AUDIO] ScoopVideo idle_flag stalled >=3s; reopening in-place");
+                        s2_scoop_close(&sess);
+                        sess_open = false;
+                        if (R_FAILED(s2_scoop_try_open(&sess))) {
+                            break;
+                        }
+                        sess_open = true;
+                        reopened_for_stall = true;
+                        last_reopen_ns = now_ns;
+                        idle_stall_start_ns = 0ULL;
+                    }
+                } else {
+                    idle_stall_start_ns = 0ULL;
+                }
+                continue;
+            }
+            idle_stall_start_ns = 0ULL;
+            reopened_for_stall = false;
             S2AudioPacketHeader ahdr = { S2_AUDIO_MAGIC, (u32)got };
             memcpy(pcm_buf, &ahdr, sizeof(ahdr));
             if (!s2_usb_send_packet(pcm_buf, (u32)(sizeof(ahdr) + got), my_gen)) {
@@ -2846,7 +2898,9 @@ static void usb_audio_thread_main(void* arg) {
                 break;
             }
         }
-        s2_scoop_close(&sess);
+        if (sess_open) {
+            s2_scoop_close(&sess);
+        }
         poc_log("[USB-AUDIO] ScoopVideo closed");
     }
     free(pcm_buf);
@@ -2860,7 +2914,7 @@ static void usb_session_thread_main(void* arg) {
             continue;
         }
         poc_log("[USB] starting unified S2ST session over USB-C");
-        stream_home_mjpeg(-1, true);
+        stream_home_mjpeg(-1, true, 0u);
         poc_log("[USB] unified S2ST session ended");
         svcSleepThread(50000000ULL);
     }
@@ -2874,23 +2928,17 @@ static void usb_ctrl_thread_main(void* arg) {
         return;
     }
 
-    bool rx_posted = false;
     u32  rx_urb_id = 0;
     int  rx_err_streak = 0;
+    int  state_err_streak = 0;
 
     while (atomic_load(&g_running)) {
         s2_flush_settings_if_due(false);
         if (!atomic_load(&g_usb_enabled) || atomic_load(&g_usb_paused) || atomic_load(&g_tcp_viewer_active)) {
             rx_err_streak = 0;
+            state_err_streak = 0;
             s2_usb_stop_session();
-            if (rx_posted) {
-                s2_usb_ep_cancel(&g_usb_dev.ep_out);
-                UsbDsReportData drep;
-                memset(&drep, 0, sizeof(drep));
-                (void)s2_usb_ep_get_report(&g_usb_dev.ep_out, &drep);
-                eventClear(&g_usb_dev.ep_out.completion_event);
-                rx_posted = false;
-            }
+            s2_usb_rx_cancel_drain();
             if (g_usb_dev.active) {
                 s2_usb_dev_close(&g_usb_dev);
                 atomic_store(&g_usb_dev_is_open, false);
@@ -2918,13 +2966,33 @@ static void usb_ctrl_thread_main(void* arg) {
                 atomic_store(&g_usb_last_state, 0u);
                 continue;
             }
+            state_err_streak = 0;
+            rx_err_streak = 0;
             poc_log("[USB] usb:ds active (VID=1209 PID=BEEB, USB 2.0/3.0 SuperSpeed)");
         }
 
         UsbState st = UsbState_Detached;
         UsbDeviceSpeed sp = UsbDeviceSpeed_None;
-        usbDsGetState(&st);
-        usbDsGetSpeed(&sp);
+        Result st_rc = usbDsGetState(&st);
+        if (R_FAILED(st_rc)) {
+            state_err_streak++;
+            if (state_err_streak >= 5) {
+                poc_log("[USB] usbDsGetState failed %d times (rc=0x%x); reopening usb:ds", state_err_streak, st_rc);
+                s2_usb_stop_session();
+                s2_usb_rx_cancel_drain();
+                s2_usb_dev_close(&g_usb_dev);
+                atomic_store(&g_usb_dev_is_open, false);
+                atomic_store(&g_usb_last_state, 0u);
+                state_err_streak = 0;
+                rx_err_streak = 0;
+                s2_sleep_ms(500u);
+                continue;
+            }
+            svcSleepThread(50000000ULL);
+            continue;
+        }
+        state_err_streak = 0;
+        (void)usbDsGetSpeed(&sp);
         atomic_store(&g_usb_last_state, (u32)st);
 
         if (st != UsbState_Configured) {
@@ -2932,25 +3000,15 @@ static void usb_ctrl_thread_main(void* arg) {
             if (s2_usb_stop_session()) {
                 poc_log("[USB] host detached; stopping USB stream");
             }
-            if (rx_posted) {
-                s2_usb_ep_cancel(&g_usb_dev.ep_out);
-                UsbDsReportData drep;
-                memset(&drep, 0, sizeof(drep));
-                (void)s2_usb_ep_get_report(&g_usb_dev.ep_out, &drep);
-                eventClear(&g_usb_dev.ep_out.completion_event);
-                rx_posted = false;
-            }
+            s2_usb_rx_cancel_drain();
             svcSleepThread(50000000ULL);
             continue;
         }
 
-        if (!rx_posted) {
+        if (!s2_usb_rx_is_posted()) {
             memset(rx_buf, 0, sizeof(S2UsbCtrlPacket));
-            eventClear(&g_usb_dev.ep_out.completion_event);
-            armDCacheFlush(rx_buf, S2_USB_CTRL_BUF_SZ);
-            Result prc = s2_usb_ep_post_async(&g_usb_dev.ep_out, rx_buf, S2_USB_CTRL_BUF_SZ, &rx_urb_id);
+            Result prc = s2_usb_rx_post(rx_buf, S2_USB_CTRL_BUF_SZ, &rx_urb_id);
             if (R_SUCCEEDED(prc)) {
-                rx_posted = true;
                 rx_err_streak = 0;
             } else {
                 rx_err_streak++;
@@ -2958,6 +3016,7 @@ static void usb_ctrl_thread_main(void* arg) {
                     poc_log("[USB] ep_out post_async failed %d times (last rc=0x%x); reopening usb:ds",
                             rx_err_streak, prc);
                     s2_usb_stop_session();
+                    s2_usb_rx_cancel_drain();
                     s2_usb_dev_close(&g_usb_dev);
                     atomic_store(&g_usb_dev_is_open, false);
                     atomic_store(&g_usb_last_state, 0u);
@@ -2970,14 +3029,9 @@ static void usb_ctrl_thread_main(void* arg) {
             }
         }
 
-        if (rx_posted && R_SUCCEEDED(eventWait(&g_usb_dev.ep_out.completion_event, 50000000ULL))) {
-            eventClear(&g_usb_dev.ep_out.completion_event);
-            rx_posted = false;
-            UsbDsReportData rep;
-            memset(&rep, 0, sizeof(rep));
-            u32 req_sz = 0, xfer_sz = 0;
-            if (R_SUCCEEDED(s2_usb_ep_get_report(&g_usb_dev.ep_out, &rep)) &&
-                R_SUCCEEDED(usbDsParseReportData(&rep, rx_urb_id, &req_sz, &xfer_sz))) {
+        if (s2_usb_rx_is_posted() && R_SUCCEEDED(eventWait(&g_usb_dev.ep_out.completion_event, 50000000ULL))) {
+            u32 xfer_sz = 0;
+            if (s2_usb_rx_complete(rx_urb_id, &xfer_sz)) {
                 if (xfer_sz >= sizeof(S2UsbCtrlPacket)) {
                     armDCacheFlush(rx_buf, sizeof(S2UsbCtrlPacket));
                     S2UsbCtrlPacket pkt;
@@ -3010,20 +3064,12 @@ static void usb_ctrl_thread_main(void* arg) {
                         poc_log("[USB] set H264 bitrate=%u Mbps (gen=%u)", mbps, gen);
                     }
                 }
-            } else {
-                s2_usb_ep_cancel(&g_usb_dev.ep_out);
-                memset(&rep, 0, sizeof(rep));
-                (void)s2_usb_ep_get_report(&g_usb_dev.ep_out, &rep);
-                eventClear(&g_usb_dev.ep_out.completion_event);
             }
         }
     }
 
     s2_usb_stop_session();
-    if (rx_posted) {
-        s2_usb_ep_cancel(&g_usb_dev.ep_out);
-        eventClear(&g_usb_dev.ep_out.completion_event);
-    }
+    s2_usb_rx_cancel_drain();
     s2_usb_dev_close(&g_usb_dev);
     atomic_store(&g_usb_dev_is_open, false);
     atomic_store(&g_usb_last_state, 0u);
@@ -3096,7 +3142,20 @@ static void audio_thread_main(void* arg) {
                 s2_sleep_ms(500u);
                 continue;
             }
-            poc_log("[AUDIO] client connected; streaming 48kHz stereo PCM");
+            bool sess_open = true;
+            bool is_eth = s2_query_is_ethernet();
+            const size_t pcm_cap = 1920u * S2_AUDIO_FRAME_BYTES;
+            /* Batch 20 ms (960 frames = 3840 B) on Wi-Fi to halve TCP packet overhead; keep 10 ms on Ethernet. */
+            const size_t batch_target = is_eth ? 1u : (960u * S2_AUDIO_FRAME_BYTES);
+            size_t acc_bytes = 0u;
+            u64 batch_start_ns = 0ULL;
+            u64 idle_stall_start_ns = 0ULL;
+            u64 last_reopen_ns = 0ULL;
+            bool reopened_for_stall = false;
+            u32 active_ticks = 0u;
+            bool ip_changed = false;
+            poc_log("[AUDIO] client connected (%s, batch=%zu B); streaming 48kHz stereo PCM",
+                    is_eth ? "Ethernet" : "Wi-Fi", batch_target);
 
             while (atomic_load(&g_running)) {
                 if (sess.has_ev) {
@@ -3106,34 +3165,86 @@ static void audio_thread_main(void* arg) {
                 }
                 if (!atomic_load(&g_running)) break;
 
+                u32 max_f = (u32)((pcm_cap - acc_bytes) / S2_AUDIO_FRAME_BYTES);
+                if (max_f == 0u) max_f = 1u;
                 bool ring_err = false;
-                size_t got = s2_audio_read_pcm(&sess, pcm_buf + sizeof(S2AudioPacketHeader), 1920u, &ring_err);
+                bool is_idle = false;
+                size_t got = s2_audio_read_pcm(&sess, pcm_buf + sizeof(S2AudioPacketHeader) + acc_bytes,
+                                               max_f, &ring_err, &is_idle);
                 if (ring_err) {
                     poc_log("[AUDIO] ring index error; restarting session");
                     break;
                 }
-                if (got == 0u) {
-                    int peer_err = 0;
-                    if (tcp_peer_closed(cli, &peer_err)) {
-                        poc_log("[AUDIO] TCP peer closed while silent (errno=%d)", peer_err);
+
+                u64 now_ns = armTicksToNs(armGetSystemTick());
+                if (got > 0u) {
+                    if (acc_bytes == 0u) batch_start_ns = now_ns;
+                    acc_bytes += got;
+                    idle_stall_start_ns = 0ULL;
+                    reopened_for_stall = false;
+                    active_ticks++;
+                    if ((active_ticks % 50u) == 0u && bound_ip != 0u &&
+                        s2_query_current_ip_cached() != bound_ip) {
+                        ip_changed = true;
+                        poc_log("[AUDIO] network IP changed during audio stream; closing session");
                         break;
+                    }
+                    if (acc_bytes < batch_target &&
+                        now_ns >= batch_start_ns && (now_ns - batch_start_ns) < 25000000ULL) {
+                        continue;
+                    }
+                } else if (acc_bytes == 0u) {
+                    int peer_err = 0;
+                    if (s2_tcp_session_lost(cli, bound_ip, &peer_err, &ip_changed)) {
+                        poc_log("[AUDIO] TCP session lost while silent (ip_chg=%d errno=%d)",
+                                ip_changed ? 1 : 0, peer_err);
+                        break;
+                    }
+                    if (is_idle) {
+                        if (idle_stall_start_ns == 0ULL) {
+                            idle_stall_start_ns = now_ns;
+                        } else if (!reopened_for_stall &&
+                                   now_ns >= idle_stall_start_ns &&
+                                   (now_ns - idle_stall_start_ns) >= 3000000000ULL &&
+                                   (last_reopen_ns == 0ULL || (now_ns >= last_reopen_ns && (now_ns - last_reopen_ns) >= 5000000000ULL))) {
+                            poc_log("[AUDIO] ScoopVideo idle_flag stalled >=3s; reopening in-place");
+                            s2_scoop_close(&sess);
+                            sess_open = false;
+                            if (R_FAILED(s2_scoop_try_open(&sess))) {
+                                break;
+                            }
+                            sess_open = true;
+                            reopened_for_stall = true;
+                            last_reopen_ns = now_ns;
+                            idle_stall_start_ns = 0ULL;
+                        }
+                    } else {
+                        idle_stall_start_ns = 0ULL;
                     }
                     continue;
                 }
 
-                S2AudioPacketHeader ahdr = { S2_AUDIO_MAGIC, (u32)got };
+                S2AudioPacketHeader ahdr = { S2_AUDIO_MAGIC, (u32)acc_bytes };
                 memcpy(pcm_buf, &ahdr, sizeof(ahdr));
-                if (!tcp_send_all(cli, pcm_buf, sizeof(ahdr) + got)) {
+                bool sent_ok = tcp_send_all(cli, pcm_buf, sizeof(ahdr) + acc_bytes);
+                acc_bytes = 0u;
+                if (!sent_ok) {
                     break;
                 }
             }
 
-            s2_scoop_close(&sess);
+            if (sess_open) {
+                s2_scoop_close(&sess);
+            }
             mutexLock(&g_srv_fd_mtx);
             g_audio_cli_fd = -1;
             close(cli);
             mutexUnlock(&g_srv_fd_mtx);
             poc_log("[AUDIO] client disconnected; ScoopVideo closed");
+            if (ip_changed || (bound_ip != 0u && s2_query_current_ip_cached() != bound_ip)) {
+                poc_log("[AUDIO] network changed; rebinding :%u", S2_AUDIO_PORT);
+                break;
+            }
         }
 
         mutexLock(&g_srv_fd_mtx);
@@ -3148,7 +3259,7 @@ static void audio_thread_main(void* arg) {
 
 static void run_stream_server(void) {
     // Raise main thread from NPDM default 0x3a (58) to unified video stream priority 0x30 (48)
-    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: relay/sender/audio 0x2e > ctrl/usb_ctrl/video 0x30).
+    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: audio 0x2a > Ultrahand 0x2c > relay/sender 0x2e > ctrl/usb_ctrl/video 0x30).
     Result prio_rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30);
     if (R_FAILED(prio_rc)) {
         poc_log("[NET] svcSetThreadPriority(0x30) rc=0x%x", prio_rc);
@@ -3201,12 +3312,12 @@ static void run_stream_server(void) {
     bool ctrl_started = s2_spawn_thread(&ctrl_thr, ctrl_thread_main, NULL, 0x10000, 0x30, -2);
 
     Thread audio_thr;
-    bool audio_started = s2_spawn_thread(&audio_thr, audio_thread_main, NULL, 0x10000, 0x2e, -2);
+    bool audio_started = s2_spawn_thread(&audio_thr, audio_thread_main, NULL, 0x10000, 0x2a, -2);
 
     Thread usb_ctrl_thr, usb_sess_thr, usb_aud_thr;
     bool usb_ctrl_started = s2_spawn_thread(&usb_ctrl_thr, usb_ctrl_thread_main, NULL, 0x8000, 0x30, -2);
     bool usb_sess_started = s2_spawn_thread(&usb_sess_thr, usb_session_thread_main, NULL, 0x10000, 0x30, -2);
-    bool usb_aud_started  = s2_spawn_thread(&usb_aud_thr, usb_audio_thread_main, NULL, 0x10000, 0x2e, -2);
+    bool usb_aud_started  = s2_spawn_thread(&usb_aud_thr, usb_audio_thread_main, NULL, 0x10000, 0x2a, -2);
 
     while (atomic_load(&g_running)) {
         u32 bound_ip = s2_query_current_ip_cached();
@@ -3259,11 +3370,15 @@ static void run_stream_server(void) {
             struct timeval sndto = { .tv_sec = 5, .tv_usec = 0 };
             setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
 
-            stream_home_mjpeg(cli, false);
+            stream_home_mjpeg(cli, false, bound_ip);
             mutexLock(&g_srv_fd_mtx);
             g_stream_cli_fd = -1;
             close(cli);
             mutexUnlock(&g_srv_fd_mtx);
+            if (bound_ip != 0u && s2_query_current_ip_cached() != bound_ip) {
+                poc_log("[STREAM] network changed during session; rebinding :%u", S2_STREAM_PORT);
+                break;
+            }
         }
 
         mutexLock(&g_srv_fd_mtx);
@@ -3301,6 +3416,7 @@ int main(void) {
     mutexInit(&g_active_sender_mtx);
     mutexInit(&g_stream_session_mtx);
     mutexInit(&g_usb_tx_mtx);
+    mutexInit(&g_usb_rx_mtx);
     mutexInit(&g_nv12_mtx);
     condvarInit(&g_nv12_cv);
     condvarInit(&g_nv12_read_done_cv);

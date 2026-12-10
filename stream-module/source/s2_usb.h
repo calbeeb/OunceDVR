@@ -47,12 +47,17 @@ typedef struct {
 
 typedef struct {
     bool           active;
+    bool           rx_posted; /* Protected by g_usb_rx_mtx */
     S2UsbInterface intf;
     S2UsbEndpoint  ep_in;
     S2UsbEndpoint  ep_out;
 } S2UsbDevice;
 
+/* Lock order whenever both are taken (s2_usb_dev_open / s2_usb_dev_close):
+ *   1. g_usb_tx_mtx (protects dev->active and ep_in IPC)
+ *   2. g_usb_rx_mtx (protects dev->rx_posted and ep_out IPC; never held across eventWait) */
 static Mutex       g_usb_tx_mtx;
+static Mutex       g_usb_rx_mtx;
 static S2UsbDevice g_usb_dev = {0};
 /* Packed atomic session state: (gen << 1) | (streaming ? 1u : 0u), gen in 1..0x7FFFFFFF */
 static atomic_uint g_usb_session_state = (1u << 1);
@@ -158,8 +163,16 @@ static Result s2_usb_ep_set_zlt(S2UsbEndpoint* ep, bool zlt) {
 
 static void s2_usb_dev_close(S2UsbDevice* dev) {
     mutexLock(&g_usb_tx_mtx);
+    mutexLock(&g_usb_rx_mtx);
     if (dev->active) {
-        if (dev->ep_out.initialized) s2_usb_ep_cancel(&dev->ep_out);
+        if (dev->ep_out.initialized && dev->rx_posted) {
+            (void)s2_usb_ep_cancel(&dev->ep_out);
+            UsbDsReportData drep;
+            memset(&drep, 0, sizeof(drep));
+            (void)s2_usb_ep_get_report(&dev->ep_out, &drep);
+            eventClear(&dev->ep_out.completion_event);
+            dev->rx_posted = false;
+        }
         usbDsDisable();
         s2_usb_endpoint_close(&dev->ep_in);
         s2_usb_endpoint_close(&dev->ep_out);
@@ -167,6 +180,7 @@ static void s2_usb_dev_close(S2UsbDevice* dev) {
         usbDsExit();
         dev->active = false;
     }
+    mutexUnlock(&g_usb_rx_mtx);
     mutexUnlock(&g_usb_tx_mtx);
 }
 
@@ -304,7 +318,10 @@ static Result s2_usb_dev_open(S2UsbDevice* dev) {
     if (R_FAILED(rc)) goto fail;
 
     mutexLock(&g_usb_tx_mtx);
+    mutexLock(&g_usb_rx_mtx);
     dev->active = true;
+    dev->rx_posted = false;
+    mutexUnlock(&g_usb_rx_mtx);
     mutexUnlock(&g_usb_tx_mtx);
     return 0;
 
@@ -390,11 +407,74 @@ static u32 s2_usb_restart_session(bool want_video, bool want_audio) {
 }
 
 static void s2_usb_cancel_ep_out_safe(void) {
-    mutexLock(&g_usb_tx_mtx);
-    if (g_usb_dev.active && g_usb_dev.ep_out.initialized) {
+    mutexLock(&g_usb_rx_mtx);
+    if (g_usb_dev.active && g_usb_dev.ep_out.initialized && g_usb_dev.rx_posted) {
         (void)s2_usb_ep_cancel(&g_usb_dev.ep_out);
     }
-    mutexUnlock(&g_usb_tx_mtx);
+    mutexUnlock(&g_usb_rx_mtx);
+}
+
+static bool s2_usb_rx_is_posted(void) {
+    mutexLock(&g_usb_rx_mtx);
+    bool posted = g_usb_dev.active && g_usb_dev.rx_posted;
+    mutexUnlock(&g_usb_rx_mtx);
+    return posted;
+}
+
+static Result s2_usb_rx_post(void* rx_buf, u32 size, u32* out_urb_id) {
+    mutexLock(&g_usb_rx_mtx);
+    if (!g_usb_dev.active || !g_usb_dev.ep_out.initialized) {
+        mutexUnlock(&g_usb_rx_mtx);
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    eventClear(&g_usb_dev.ep_out.completion_event);
+    armDCacheFlush(rx_buf, size);
+    Result rc = s2_usb_ep_post_async(&g_usb_dev.ep_out, rx_buf, size, out_urb_id);
+    if (R_SUCCEEDED(rc)) {
+        g_usb_dev.rx_posted = true;
+    }
+    mutexUnlock(&g_usb_rx_mtx);
+    return rc;
+}
+
+static bool s2_usb_rx_complete(u32 urb_id, u32* out_xfer_sz) {
+    if (out_xfer_sz) *out_xfer_sz = 0u;
+    mutexLock(&g_usb_rx_mtx);
+    if (!g_usb_dev.active || !g_usb_dev.ep_out.initialized) {
+        g_usb_dev.rx_posted = false;
+        mutexUnlock(&g_usb_rx_mtx);
+        return false;
+    }
+    eventClear(&g_usb_dev.ep_out.completion_event);
+    g_usb_dev.rx_posted = false;
+    UsbDsReportData rep;
+    memset(&rep, 0, sizeof(rep));
+    u32 req_sz = 0, xfer_sz = 0;
+    bool ok = R_SUCCEEDED(s2_usb_ep_get_report(&g_usb_dev.ep_out, &rep)) &&
+              R_SUCCEEDED(usbDsParseReportData(&rep, urb_id, &req_sz, &xfer_sz));
+    if (ok) {
+        if (out_xfer_sz) *out_xfer_sz = xfer_sz;
+    } else {
+        (void)s2_usb_ep_cancel(&g_usb_dev.ep_out);
+        memset(&rep, 0, sizeof(rep));
+        (void)s2_usb_ep_get_report(&g_usb_dev.ep_out, &rep);
+        eventClear(&g_usb_dev.ep_out.completion_event);
+    }
+    mutexUnlock(&g_usb_rx_mtx);
+    return ok;
+}
+
+static void s2_usb_rx_cancel_drain(void) {
+    mutexLock(&g_usb_rx_mtx);
+    if (g_usb_dev.active && g_usb_dev.ep_out.initialized && g_usb_dev.rx_posted) {
+        (void)s2_usb_ep_cancel(&g_usb_dev.ep_out);
+        UsbDsReportData drep;
+        memset(&drep, 0, sizeof(drep));
+        (void)s2_usb_ep_get_report(&g_usb_dev.ep_out, &drep);
+        eventClear(&g_usb_dev.ep_out.completion_event);
+        g_usb_dev.rx_posted = false;
+    }
+    mutexUnlock(&g_usb_rx_mtx);
 }
 
 /* Thread-safe, zero-copy page-aligned Bulk IN packet send (shared by S2ST video + SW2A audio).

@@ -59,6 +59,7 @@ elseif(APPLE)
             MACOSX_BUNDLE TRUE
             MACOSX_BUNDLE_BUNDLE_NAME "OunceDVR"
             MACOSX_BUNDLE_GUI_IDENTIFIER "org.ouncedvr.viewer"
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
         )
     endif()
 else()
@@ -280,7 +281,7 @@ list(REMOVE_DUPLICATES _lic_prefixes)
 
 set(_license_script "${CMAKE_CURRENT_BINARY_DIR}/bundle_licenses_$<CONFIG>.cmake")
 file(GENERATE OUTPUT "${_license_script}" CONTENT
-"set(_out \"$<TARGET_FILE_DIR:OunceDVR>/licenses\")
+"set(_out \"${OUNCEDVR_OUTPUT_DIR}/licenses\")
 file(MAKE_DIRECTORY \"\${_out}\")
 set(_prefixes \"${_lic_prefixes}\")
 set(_repo_license \"${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE\")
@@ -363,5 +364,5 @@ endif()
 
 add_custom_command(TARGET OunceDVR POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -P "${_license_script}"
-    COMMENT "Bundling licenses into $<TARGET_FILE_DIR:OunceDVR>/licenses"
+    COMMENT "Bundling licenses into ${OUNCEDVR_OUTPUT_DIR}/licenses"
 )

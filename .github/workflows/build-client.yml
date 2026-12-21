@@ -292,4 +292,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la artifacts
-          gh release upload "${{ github.event.release.tag_name }}" artifacts/*.zip --clobber
+          gh release upload "${{ github.event.release.tag_name }}" artifacts/*.zip --repo "${{ github.repository }}" --clobber

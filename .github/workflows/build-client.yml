@@ -59,10 +59,10 @@ jobs:
           (cd client/build/dist && zip -rq "$OLDPWD/release-out/stream_client-windows-x64.zip" .)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: stream_client-windows-x64
           path: release-out/stream_client-windows-x64.zip
+          archive: false
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
@@ -175,10 +175,10 @@ jobs:
           (cd client/build/dist && zip -rq "$OLDPWD/release-out/stream_client-linux-${{ matrix.arch }}.zip" .)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: stream_client-linux-${{ matrix.arch }}
           path: release-out/stream_client-linux-${{ matrix.arch }}.zip
+          archive: false
 
   build-macos:
     name: Build macOS (arm64)
@@ -267,10 +267,10 @@ jobs:
           (cd client/build/dist && zip -rqy "$OLDPWD/release-out/stream_client-macos-arm64.zip" OunceDVR.app licenses)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: stream_client-macos-arm64
           path: release-out/stream_client-macos-arm64.zip
+          archive: false
 
   attach-release:
     name: Attach zips to GitHub Release
@@ -281,12 +281,15 @@ jobs:
       contents: write
     steps:
       - name: Download built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
+          merge-multiple: true
+          skip-decompress: true
 
       - name: Upload assets to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" artifacts/*/*.zip --clobber
+          ls -la artifacts
+          gh release upload "${{ github.event.release.tag_name }}" artifacts/*.zip --clobber

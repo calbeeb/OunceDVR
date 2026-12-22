@@ -1,5 +1,5 @@
 # OunceDVR
-A collaborative project with rushinz ([gitlab](https://gitlab.com/rushinz), [github](https://github.com/rushinzz))
+A collaborative project with [rushinzz](https://github.com/rushinzz)
 ## About
 
 A screen & audio capture program designed to provide near feature-parity with a dedicated capture card wirelessly, with no extra hardware required.
@@ -55,12 +55,12 @@ Download `stream_client-<PLATFORM>.zip` from the latest release according to the
 
 ### Switch 2 Usage
  
-With the correct files on the SD card, the stream should be available as soon as you have run your exploit again.
+With the correct files on the SD card, the stream should be available as soon as kaiHEN is running.
 
 ### Client Usage
 
 Run the executable for your platform, enter your Switch 2's IP (or select the USB-C connection mode), adjust any settings, then click connect.
-Move your mouse in the window to show quick acess buttons for settings, or open them by pressing `Tab`:
+Move your mouse in the window to show quick access buttons for settings, or open them by pressing `Tab`:
 
 * Bitrate: Adjusts the quality of the stream and how much data will be transferred. Options above 20M are only recommended when:
   * The Switch 2 is connected via USB-C
@@ -80,7 +80,7 @@ cmake --build build
 
 ## Credits
 
-Massive thanks to rushinz ([gitlab](https://gitlab.com/rushinz), [github](https://github.com/rushinzz)) for his work on improving the capture method, client, and hbloader/kaihen patches.
+Massive thanks to [rushinzz](https://github.com/rushinzz) for his work on improving the capture method, client, and hbloader/kaihen patches.
 
 * **[exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce)** (ouncebrew, GPLv2 License) - Switch 2 `subsdk9` hooking framework used by `ounce-subsdk/`, forked from **[exlaunch](https://github.com/shadowninja108/exlaunch)** (shadowninja108) and incorporating **oss-rtld** (Thog, ISC License).
 * **[kaiHEN](https://github.com/ouncebrew/kaihen)** (kaiHEN contributors, GPLv2 License; `libkaihen` under ISC License) - Switch 2 homebrew & background plugin runtime (`libkaihen_plugin` / `libkaihen`) and Switch 1 subsdk loader template (`nx-subsdk/`).
@@ -90,8 +90,6 @@ Massive thanks to rushinz ([gitlab](https://gitlab.com/rushinz), [github](https:
 * **[SDL2](https://www.libsdl.org/)** (zlib License) - Cross-platform windowing, rendering, audio playback, and UI for `client/`.
 * **[FFmpeg](https://ffmpeg.org/)** (`libavcodec`, `libavutil`, `libswscale`; LGPLv2.1+ / GPL depending on build configuration) - H.264 & MJPEG video decoding and scaling in `client/`, with prebuilt Windows binaries from **[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)**.
 * **[libusb](https://libusb.info/)** (`libusb-1.0`, LGPLv2.1 License) - Optional USB-C capture transport in `client/`.
-* **[ns2jb](https://gitlab.com/kurumuz/ns2jb)** (kurumuz) - Userland entrypoint used during testing.
-* **[seedsow-semi-untethered](https://gitlab.com/rushinz/seedsow-semi-untethered)** (rushinz) - Userland entrypoint used during testing.
 * **[SwitchBrew](https://switchbrew.org/)** - Horizon OS service documentation.
 
 ## License

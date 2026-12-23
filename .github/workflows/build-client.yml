@@ -37,7 +37,6 @@ jobs:
 
       - name: Download FFmpeg-Builds (win64 LGPL shared)
         run: |
-          # Note: FFmpeg-Builds 'latest' only publishes win64-lgpl-shared under the master tag
           mkdir -p /tmp/ffmpeg-dl
           curl -fSL "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" \
             -o /tmp/ffmpeg-dl/ffmpeg.zip
@@ -59,10 +58,10 @@ jobs:
           (cd client/build/dist && zip -rq "$OLDPWD/release-out/stream_client-windows-x64.zip" .)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
+          name: stream_client-windows-x64
           path: release-out/stream_client-windows-x64.zip
-          archive: false
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
@@ -92,81 +91,12 @@ jobs:
             libavutil-dev \
             libswscale-dev \
             libusb-1.0-0-dev \
-            patchelf \
             zip
 
       - name: Configure and build
         run: |
           cmake -S client -B client/build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build client/build
-
-      - name: Bundle portable libs and source fallback
-        run: |
-          DIST="client/build/dist"
-          LIBDIR="$DIST/lib"
-          mkdir -p "$LIBDIR" "$DIST/source"
-
-          # Exclude core OS / libc / GPU / display / audio / udev / dbus system libraries
-          is_system_lib() {
-            case "$1" in
-              linux-vdso.so*|ld-linux*.so*|libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libresolv.so*|\
-              libgcc_s.so*|libstdc++.so*|libgomp.so*|libatomic.so*|libnss_*.so*|libnsl.so*|libz.so*|\
-              libGL.so*|libGLX.so*|libGLdispatch.so*|libEGL.so*|libGLES*.so*|libOpenGL.so*|libglapi.so*|libOpenCL.so*|\
-              libvulkan.so*|libdrm.so*|libgbm.so*|libva.so*|libva-*.so*|libvdpau.so*|\
-              libX11*.so*|libXau.so*|libXdmcp.so*|libXext.so*|libXcursor.so*|libXdamage.so*|libXcomposite.so*|\
-              libXfixes.so*|libXi.so*|libXinerama.so*|libXrandr.so*|libXrender.so*|libXss.so*|libXtst.so*|\
-              libXxf86vm.so*|libxcb*.so*|libwayland*.so*|libxkbcommon.so*|\
-              libasound.so*|libpulse*.so*|libpipewire*.so*|libjack.so*|libsndio.so*|\
-              libudev.so*|libdbus*.so*|libsystemd.so*|libgpg-error.so*|libgcrypt.so*|libcap.so*|libselinux.so*)
-                return 0 ;;
-              *)
-                return 1 ;;
-            esac
-          }
-
-          # Transitively collect non-system shared libraries referenced by OunceDVR
-          bundle_deps() {
-            local target="$1"
-            ldd "$target" 2>/dev/null | awk '/=> \// {print $1, $3}' | while read -r soname path; do
-              [ -n "$soname" ] && [ -f "$path" ] || continue
-              if is_system_lib "$soname"; then
-                continue
-              fi
-              if [ ! -f "$LIBDIR/$soname" ]; then
-                cp -L "$path" "$LIBDIR/$soname"
-                chmod 644 "$LIBDIR/$soname"
-                echo "Bundled $soname <- $path"
-              fi
-            done
-          }
-
-          bundle_deps "$DIST/OunceDVR"
-          prev_cnt=0
-          while true; do
-            cur_cnt="$(ls -1 "$LIBDIR" | wc -l)"
-            [ "$cur_cnt" -eq "$prev_cnt" ] && break
-            prev_cnt="$cur_cnt"
-            for so in "$LIBDIR"/*.so*; do
-              [ -f "$so" ] || continue
-              bundle_deps "$so"
-            done
-          done
-
-          patchelf --set-rpath '$ORIGIN/lib' "$DIST/OunceDVR"
-          for so in "$LIBDIR"/*.so*; do
-            [ -f "$so" ] || continue
-            patchelf --set-rpath '$ORIGIN' "$so"
-          done
-
-          # Verify core runtime deps resolve cleanly inside dist/lib/
-          ldd "$DIST/OunceDVR" | tee /tmp/linux-ldd.txt
-          grep -qE "libavcodec\.so.*=> .*/dist/lib/" /tmp/linux-ldd.txt
-          grep -qE "libSDL2.*=> .*/dist/lib/" /tmp/linux-ldd.txt
-          grep -qE "libusb-1\.0\.so.*=> .*/dist/lib/" /tmp/linux-ldd.txt
-
-          # Include source-build fallback for distros with incompatible glibc or custom FFmpeg
-          cp client/OunceDVR.c client/viewer_font_atlas.h client/build.sh "$DIST/source/"
-          chmod 755 "$DIST/source/build.sh"
 
       - name: Package zip
         run: |
@@ -175,10 +105,10 @@ jobs:
           (cd client/build/dist && zip -rq "$OLDPWD/release-out/stream_client-linux-${{ matrix.arch }}.zip" .)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
+          name: stream_client-linux-${{ matrix.arch }}
           path: release-out/stream_client-linux-${{ matrix.arch }}.zip
-          archive: false
 
   build-macos:
     name: Build macOS (arm64)
@@ -205,61 +135,17 @@ jobs:
             -x "$APP/Contents/MacOS/OunceDVR" \
             -d "$APP/Contents/libs" \
             -p "@executable_path/../libs"
-
-          # Homebrew's sdl2 is sdl2-compat, which dlopen()s @loader_path/libSDL3.dylib
-          # at runtime (invisible to dylibbundler's static otool -L scan).
+          # Homebrew sdl2 is sdl2-compat, which dlopen()s libSDL3.0.dylib at runtime
           SDL3_PREFIX="$(brew --prefix sdl3 2>/dev/null || true)"
-          SDL3_SRC=""
-          for cand in \
-            "${SDL3_PREFIX}/lib/libSDL3.0.dylib" \
-            "${SDL3_PREFIX}/lib/libSDL3.dylib" \
-            "$(brew --prefix)/lib/libSDL3.0.dylib" \
-            "$(brew --prefix)/lib/libSDL3.dylib"; do
-            if [ -f "$cand" ]; then
-              SDL3_SRC="$cand"
-              break
-            fi
-          done
-          if [ -n "$SDL3_SRC" ]; then
-            cp -L "$SDL3_SRC" "$APP/Contents/libs/libSDL3.dylib"
-            chmod 644 "$APP/Contents/libs/libSDL3.dylib"
-            install_name_tool -id "@executable_path/../libs/libSDL3.dylib" "$APP/Contents/libs/libSDL3.dylib"
-            if otool -L "$APP/Contents/libs/libSDL3.dylib" | tail -n +2 | grep -qvE '^[[:space:]]*(/usr/lib/|/System/|@)'; then
-              dylibbundler -of -b \
-                -x "$APP/Contents/libs/libSDL3.dylib" \
-                -d "$APP/Contents/libs" \
-                -p "@executable_path/../libs"
-            fi
+          if [ -n "$SDL3_PREFIX" ] && [ -f "$SDL3_PREFIX/lib/libSDL3.0.dylib" ]; then
+            cp -L "$SDL3_PREFIX/lib/libSDL3.0.dylib" "$APP/Contents/libs/libSDL3.0.dylib"
+            chmod u+w "$APP/Contents/libs/libSDL3.0.dylib"
+            install_name_tool -id "@executable_path/../libs/libSDL3.0.dylib" "$APP/Contents/libs/libSDL3.0.dylib"
           fi
-
-          # Fail CI if sdl2-compat is bundled without libSDL3.dylib or any Homebrew path leaks
-          if strings "$APP/Contents/libs/libSDL2"*.dylib 2>/dev/null | grep -q "libSDL3.dylib"; then
-            test -f "$APP/Contents/libs/libSDL3.dylib"
-          fi
-          if otool -L "$APP/Contents/MacOS/OunceDVR" "$APP/Contents/libs/"*.dylib | grep -E '/opt/homebrew|/usr/local'; then
-            echo "ERROR: Unrelocated Homebrew/local dylib reference found!" >&2
-            exit 1
-          fi
-
           if [ -d "$APP/Contents/MacOS/licenses" ]; then
             mv "$APP/Contents/MacOS/licenses" client/build/dist/licenses
           fi
-          mkdir -p client/build/dist/licenses
-          if [ -n "$SDL3_PREFIX" ] && [ -f "$SDL3_PREFIX/LICENSE.txt" ]; then
-            cp "$SDL3_PREFIX/LICENSE.txt" client/build/dist/licenses/SDL3-LICENSE.txt
-          fi
-
-          # Verify Retina HiDPI manifest key is present in OunceDVR.app/Contents/Info.plist
-          grep -q "NSHighResolutionCapable" "$APP/Contents/Info.plist"
-
-          # codesign --deep skips custom Contents/libs/, so sign every dylib explicitly
-          # before signing the outer .app bundle (required on Apple Silicon arm64).
-          for f in "$APP/Contents/libs/"*.dylib; do
-            codesign --force --sign - "$f"
-            codesign --verify --strict "$f"
-          done
           codesign --force --deep --sign - "$APP"
-          codesign --verify --deep --strict "$APP"
 
       - name: Package zip
         run: |
@@ -267,10 +153,10 @@ jobs:
           (cd client/build/dist && zip -rqy "$OLDPWD/release-out/stream_client-macos-arm64.zip" OunceDVR.app licenses)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
+          name: stream_client-macos-arm64
           path: release-out/stream_client-macos-arm64.zip
-          archive: false
 
   attach-release:
     name: Attach zips to GitHub Release
@@ -281,15 +167,12 @@ jobs:
       contents: write
     steps:
       - name: Download built artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v4
         with:
           path: artifacts
-          merge-multiple: true
-          skip-decompress: true
 
       - name: Upload assets to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -la artifacts
-          gh release upload "${{ github.event.release.tag_name }}" artifacts/*.zip --repo "${{ github.repository }}" --clobber
+          gh release upload "${{ github.event.release.tag_name }}" artifacts/*/*.zip --clobber

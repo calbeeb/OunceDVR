@@ -59,7 +59,6 @@ elseif(APPLE)
             MACOSX_BUNDLE TRUE
             MACOSX_BUNDLE_BUNDLE_NAME "OunceDVR"
             MACOSX_BUNDLE_GUI_IDENTIFIER "org.ouncedvr.viewer"
-            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
         )
     endif()
 else()
@@ -246,6 +245,61 @@ foreach(_dll IN LISTS _resolved)
     endif()
 endforeach()
 
+# sdl2-compat loads SDL3.dll dynamically via LoadLibrary (not in PE imports).
+# If SDL3.dll sits next to the resolved SDL2.dll (or in search dirs), bundle it too.
+set(_sdl3_dll \"\")
+foreach(_dll IN LISTS _resolved)
+    get_filename_component(_name \"\${_dll}\" NAME)
+    string(TOLOWER \"\${_name}\" _name_lc)
+    if(_name_lc STREQUAL \"sdl2.dll\")
+        get_filename_component(_sdl2_dir \"\${_dll}\" DIRECTORY)
+        if(EXISTS \"\${_sdl2_dir}/SDL3.dll\")
+            set(_sdl3_dll \"\${_sdl2_dir}/SDL3.dll\")
+            break()
+        endif()
+    endif()
+endforeach()
+
+if(NOT _sdl3_dll AND EXISTS \"\${_out}/SDL2.dll\")
+    foreach(_d IN LISTS _existing_dirs)
+        if(EXISTS \"\${_d}/SDL3.dll\")
+            set(_sdl3_dll \"\${_d}/SDL3.dll\")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(_sdl3_dll)
+    if(NOT EXISTS \"\${_out}/SDL3.dll\")
+        file(COPY \"\${_sdl3_dll}\" DESTINATION \"\${_out}\" FOLLOW_SYMLINK_CHAIN)
+        math(EXPR _copied \"\${_copied} + 1\")
+    endif()
+    file(GET_RUNTIME_DEPENDENCIES
+        LIBRARIES \"\${_sdl3_dll}\"
+        RESOLVED_DEPENDENCIES_VAR _sdl3_resolved
+        UNRESOLVED_DEPENDENCIES_VAR _sdl3_unresolved
+        DIRECTORIES \${_existing_dirs}
+        PRE_EXCLUDE_REGEXES
+            \"^[Aa][Pp][Ii]-[Mm][Ss]-.*\"
+            \"^[Ee][Xx][Tt]-[Mm][Ss]-.*\"
+            \"^[Hh][Vv][Ss][Ii].*\"
+        POST_EXCLUDE_REGEXES
+            \".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Tt][Ee][Mm]32/.*\"
+            \".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Ww][Oo][Ww]64/.*\"
+            \".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ww][Ii][Nn][Ss][Xx][Ss]/.*\"
+    )
+    foreach(_dll IN LISTS _sdl3_resolved)
+        get_filename_component(_name \"\${_dll}\" NAME)
+        if(NOT EXISTS \"\${_out}/\${_name}\")
+            file(COPY \"\${_dll}\" DESTINATION \"\${_out}\" FOLLOW_SYMLINK_CHAIN)
+            math(EXPR _copied \"\${_copied} + 1\")
+        endif()
+    endforeach()
+    if(_sdl3_unresolved)
+        list(APPEND _unresolved \${_sdl3_unresolved})
+    endif()
+endif()
+
 message(STATUS \"Bundled \${_copied} runtime DLL(s) into \${_out}\")
 if(_unresolved)
     message(WARNING \"Unresolved DLL dependencies: \${_unresolved}\")
@@ -281,7 +335,7 @@ list(REMOVE_DUPLICATES _lic_prefixes)
 
 set(_license_script "${CMAKE_CURRENT_BINARY_DIR}/bundle_licenses_$<CONFIG>.cmake")
 file(GENERATE OUTPUT "${_license_script}" CONTENT
-"set(_out \"${OUNCEDVR_OUTPUT_DIR}/licenses\")
+"set(_out \"$<TARGET_FILE_DIR:OunceDVR>/licenses\")
 file(MAKE_DIRECTORY \"\${_out}\")
 set(_prefixes \"${_lic_prefixes}\")
 set(_repo_license \"${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE\")
@@ -305,19 +359,39 @@ _copy_first_license(\"OunceDVR\" \"OunceDVR-LICENSE.txt\"
     \"${CMAKE_CURRENT_SOURCE_DIR}/LICENSE\"
 )
 
-# 2. SDL2 (zlib)
+# 2. SDL2 / sdl2-compat (zlib)
 set(_sdl2_cands \"\")
 foreach(_p IN LISTS _prefixes)
     list(APPEND _sdl2_cands
         \"\${_p}/share/licenses/SDL2/LICENSE.txt\"
         \"\${_p}/share/licenses/sdl2/LICENSE.txt\"
+        \"\${_p}/share/licenses/sdl2-compat/LICENSE.txt\"
         \"\${_p}/share/sdl2/copyright\"
         \"\${_p}/share/doc/libsdl2-dev/copyright\"
         \"\${_p}/share/doc/SDL2/LICENSE.txt\"
         \"\${_p}/opt/sdl2/LICENSE.txt\"
+        \"\${_p}/opt/sdl2-compat/LICENSE.txt\"
     )
 endforeach()
 _copy_first_license(\"SDL2\" \"SDL2-LICENSE.txt\" \${_sdl2_cands})
+
+# 2b. SDL3 (zlib, only when sdl2-compat / SDL3 is present)
+foreach(_p IN LISTS _prefixes)
+    foreach(_cand
+        \"\${_p}/share/licenses/sdl3/LICENSE.txt\"
+        \"\${_p}/share/licenses/SDL3/LICENSE.txt\"
+        \"\${_p}/opt/sdl3/LICENSE.txt\"
+    )
+        if(EXISTS \"\${_cand}\" AND NOT IS_DIRECTORY \"\${_cand}\")
+            configure_file(\"\${_cand}\" \"\${_out}/SDL3-LICENSE.txt\" COPYONLY)
+            message(STATUS \"Bundled SDL3 license: SDL3-LICENSE.txt\")
+            break()
+        endif()
+    endforeach()
+    if(EXISTS \"\${_out}/SDL3-LICENSE.txt\")
+        break()
+    endif()
+endforeach()
 
 # 3. FFmpeg (LGPL / GPL depending on build)
 set(_ff_cands \"\")
@@ -364,5 +438,5 @@ endif()
 
 add_custom_command(TARGET OunceDVR POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -P "${_license_script}"
-    COMMENT "Bundling licenses into ${OUNCEDVR_OUTPUT_DIR}/licenses"
+    COMMENT "Bundling licenses into $<TARGET_FILE_DIR:OunceDVR>/licenses"
 )
